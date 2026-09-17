@@ -1,5 +1,6 @@
 export default defineNuxtConfig({
   compatibilityDate: "2025-07-15",
+  modules: ["@nuxt/ui"],
   devtools: { enabled: false },
   devServer: {
     port: 3001,

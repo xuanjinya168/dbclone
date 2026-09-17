@@ -1,42 +1,50 @@
 <template>
-  <div>
-    <label class="field">
-      常用账号
-      <div class="inline">
-        <select :value="accountId" @change="onAccountChange(($event.target as HTMLInputElement).value)">
-          <option value="">选择已保存账号</option>
-          <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.name }}</option>
-        </select>
-        <button class="btn-ghost" type="button" @click="$emit('save')">保存</button>
-        <button class="btn-ghost" type="button" @click="$emit('delete')">删除</button>
+  <div class="space-y-3">
+    <UFormField label="常用账号">
+      <div class="flex gap-2">
+        <USelect
+          :model-value="accountId || undefined"
+          :items="accountItems"
+          placeholder="选择已保存账号"
+          value-key="value"
+          class="flex-1"
+          @update:model-value="onAccountChange"
+        />
+        <UButton color="neutral" variant="outline" @click="$emit('save')">保存</UButton>
+        <UButton color="neutral" variant="outline" @click="$emit('delete')">删除</UButton>
       </div>
-    </label>
-    <div class="row">
-      <label class="field">
-        主机
-        <input :value="config.host" @input="patch({ host: ($event.target as HTMLInputElement).value })">
-      </label>
-      <label class="field">
-        端口
-        <input type="number" :value="config.port" @input="patch({ port: Number(($event.target as HTMLInputElement).value) })">
-      </label>
+    </UFormField>
+    <div class="grid grid-cols-3 gap-3">
+      <UFormField label="主机" class="col-span-2">
+        <UInput :model-value="config.host" class="w-full" @update:model-value="patch({ host: String($event ?? '') })" />
+      </UFormField>
+      <UFormField label="端口">
+        <UInput
+          type="number"
+          :model-value="config.port"
+          class="w-full"
+          @update:model-value="patch({ port: Number($event) })"
+        />
+      </UFormField>
     </div>
-    <div class="row-2">
-      <label class="field">
-        用户名
-        <input :value="config.username" @input="patch({ username: ($event.target as HTMLInputElement).value })">
-      </label>
-      <label class="field">
-        密码
-        <input type="password" :value="config.password" @input="patch({ password: ($event.target as HTMLInputElement).value })">
-      </label>
+    <div class="grid grid-cols-2 gap-3">
+      <UFormField label="用户名">
+        <UInput :model-value="config.username" class="w-full" @update:model-value="patch({ username: String($event ?? '') })" />
+      </UFormField>
+      <UFormField label="密码">
+        <UInput
+          type="password"
+          :model-value="config.password"
+          class="w-full"
+          @update:model-value="patch({ password: String($event ?? '') })"
+        />
+      </UFormField>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-type DbConfig = { host: string; port: number; username: string; password: string };
-type DbAccount = DbConfig & { id: string; name: string };
+import type { DbAccount, DbConfig } from "~/types/db";
 
 const props = defineProps<{
   config: DbConfig;
@@ -51,11 +59,15 @@ const emit = defineEmits<{
   delete: [];
 }>();
 
+const accountItems = computed(() =>
+  props.accounts.map((account) => ({ label: account.name, value: account.id }))
+);
+
 function patch(partial: Partial<DbConfig>) {
   emit("update:config", { ...props.config, ...partial });
 }
 
-function onAccountChange(id: string) {
-  emit("update:accountId", id);
+function onAccountChange(id: string | undefined) {
+  emit("update:accountId", id || "");
 }
 </script>

@@ -1,213 +1,199 @@
 <template>
-  <div class="page-wrap">
-    <p class="kicker">NUXT · VUE 3</p>
-    <h1>MySQL 数据库同步工具</h1>
-    <p class="lead">按库勾选表后，将源库表结构与数据覆盖到目标库。目标表会被删除并重建。</p>
+  <UApp>
+    <div class="max-w-5xl mx-auto px-5 py-8 pb-16">
+      <p class="text-xs font-bold tracking-widest text-primary mb-1.5">NUXT · VUE 3</p>
+      <h1 class="text-3xl font-semibold text-highlighted mb-1.5">MySQL 数据库同步工具</h1>
+      <p class="text-muted mb-6">按库勾选表后，将源库表结构与数据覆盖到目标库。目标表会被删除并重建。</p>
 
-    <ol class="step-bar">
-      <li v-for="item in steps" :key="item.value" class="step" :class="{ 'is-current': step === item.value, 'is-done': step > item.value }">
-        <span>{{ item.value }}</span>{{ item.label }}
-      </li>
-    </ol>
+      <UStepper v-model="step" :items="steps" disabled class="w-full mb-6" />
 
-    <div class="grid-2">
-      <section class="card">
-        <div class="card-head source">源数据库</div>
-        <div class="card-body">
-          <ConnectionFields
-            v-model:config="source"
-            v-model:account-id="sourceAccountId"
-            :accounts="accounts"
-            @save="openSave('source')"
-            @delete="deleteAccount('source')"
-          />
-          <button class="btn-brand" type="button" @click="testConnection('source')">测试连接</button>
-          <span class="status" :class="statusClass(sourceStatus)">{{ sourceStatus }}</span>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-head target">目标数据库</div>
-        <div class="card-body">
-          <ConnectionFields
-            v-model:config="target"
-            v-model:account-id="targetAccountId"
-            :accounts="accounts"
-            @save="openSave('target')"
-            @delete="deleteAccount('target')"
-          />
-          <button class="btn-ok" type="button" @click="testConnection('target')">测试连接</button>
-          <span class="status" :class="statusClass(targetStatus)">{{ targetStatus }}</span>
-          <p class="hint">目标库不存在时会自动创建，库名与源库相同。</p>
-        </div>
-      </section>
-    </div>
-
-    <section class="card mt-3">
-      <div class="toolbar">
-        <strong>选择要同步的数据库</strong>
-        <div class="inline">
-          <button class="btn-ghost" type="button" @click="selectedDbs = [...databases]">全选库</button>
-          <button class="btn-ghost" type="button" @click="selectedDbs = []">取消全选</button>
-          <button class="btn-brand" type="button" @click="loadTables">加载表列表</button>
-        </div>
+      <div class="grid gap-3 md:grid-cols-2">
+        <DbConnectionCard
+          title="源数据库"
+          icon="i-lucide-database"
+          v-model:config="source"
+          v-model:account-id="sourceAccountId"
+          :accounts="accounts"
+          :status="sourceStatus"
+          @save="openSave('source')"
+          @delete="deleteAccount('source')"
+          @test="testConnection('source')"
+        />
+        <DbConnectionCard
+          title="目标数据库"
+          icon="i-lucide-server"
+          test-color="success"
+          v-model:config="target"
+          v-model:account-id="targetAccountId"
+          :accounts="accounts"
+          :status="targetStatus"
+          hint="目标库不存在时会自动创建，库名与源库相同。"
+          @save="openSave('target')"
+          @delete="deleteAccount('target')"
+          @test="testConnection('target')"
+        />
       </div>
-      <div class="card-body">
-        <div v-if="!databases.length" class="empty">
-          <strong>还没有数据库列表</strong>
-          <p>先测试源数据库连接，成功后会自动出现可勾选的库。</p>
-        </div>
-        <div v-else class="db-grid">
-          <label v-for="db in databases" :key="db" class="chip">
-            <input type="checkbox" :value="db" v-model="selectedDbs">
-            {{ db }}
-          </label>
-        </div>
-      </div>
-    </section>
 
-    <section class="card mt-3">
-      <div class="toolbar">
-        <strong>选择要同步的表</strong>
-        <div class="inline">
-          <label class="hint">
-            并行
-            <select v-model.number="parallelism">
-              <option :value="1">1 张表</option>
-              <option :value="2">2 张表</option>
-              <option :value="4">4 张表</option>
-              <option :value="8">8 张表</option>
-            </select>
-          </label>
-          <label class="hint">
-            每批
-            <select v-model.number="batchSize">
-              <option :value="500">500 行</option>
-              <option :value="1000">1000 行</option>
-              <option :value="2000">2000 行</option>
-              <option :value="5000">5000 行</option>
-            </select>
-          </label>
-          <button class="btn-ghost" type="button" @click="selectAllTables">全选表</button>
-          <button class="btn-ghost" type="button" @click="clearTables">取消全选</button>
-          <button class="btn-danger" type="button" :disabled="!selectedTableCount || syncing" @click="startSync">开始同步</button>
-        </div>
-      </div>
-      <div class="card-body">
-        <div v-if="!Object.keys(dbTables).length" class="empty">
-          <strong>{{ tableHint }}</strong>
-          <p>勾选上一步的数据库，再点「加载表列表」。</p>
-        </div>
-        <div v-for="(tables, db) in dbTables" :key="db" class="db-group">
-          <h3>
-            <label>
-              <input type="checkbox" :checked="isDbAllChecked(db)" @change="toggleDbGroup(db, ($event.target as HTMLInputElement).checked)">
-              <span>{{ db }}</span>
-              <small>({{ tables.length }} 张表)</small>
-            </label>
-          </h3>
-          <div class="table-grid">
-            <label v-for="table in tables" :key="table.tableName" class="table-item">
-              <input type="checkbox" :value="table.tableName" v-model="selectedTables[db]">
-              {{ table.tableName }}
-              <small>{{ table.rowCount }}行</small>
-            </label>
+      <UCard class="mt-3">
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <strong>选择要同步的数据库</strong>
+            <div class="flex flex-wrap gap-2">
+              <UButton color="neutral" variant="outline" @click="selectedDbs = [...databases]">全选库</UButton>
+              <UButton color="neutral" variant="outline" @click="selectedDbs = []">取消全选</UButton>
+              <UButton @click="loadTables">加载表列表</UButton>
+            </div>
           </div>
-        </div>
-      </div>
-    </section>
+        </template>
+        <UAlert
+          v-if="!databases.length"
+          color="neutral"
+          variant="subtle"
+          icon="i-lucide-database"
+          title="还没有数据库列表"
+          description="先测试源数据库连接，成功后会自动出现可勾选的库。"
+        />
+        <UCheckboxGroup
+          v-else
+          v-model="selectedDbs"
+          :items="databases"
+          variant="card"
+          orientation="horizontal"
+          :ui="{ fieldset: 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2' }"
+        />
+      </UCard>
 
-    <section v-if="job" class="card mt-3">
-      <div class="toolbar">
-        <strong>同步进度</strong>
-        <div class="inline">
-          <button v-if="job.status === 'running'" class="btn-warn" type="button" @click="control('pause')">暂停</button>
-          <button v-if="job.status === 'paused'" class="btn-brand" type="button" @click="control('resume')">继续</button>
-          <button v-if="job.status === 'running' || job.status === 'paused'" class="btn-danger" type="button" @click="control('stop')">停止</button>
+      <UCard class="mt-3">
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <strong>选择要同步的表</strong>
+            <div class="flex flex-wrap items-end gap-2">
+              <UFormField label="并行" class="w-28">
+                <USelect v-model="parallelism" :items="parallelItems" class="w-full" />
+              </UFormField>
+              <UFormField label="每批" class="w-32">
+                <USelect v-model="batchSize" :items="batchItems" class="w-full" />
+              </UFormField>
+              <UButton color="neutral" variant="outline" @click="selectAllTables">全选表</UButton>
+              <UButton color="neutral" variant="outline" @click="clearTables">取消全选</UButton>
+              <UButton color="error" :disabled="!selectedTableCount || syncing" @click="startSync">开始同步</UButton>
+            </div>
+          </div>
+        </template>
+        <UAlert
+          v-if="!Object.keys(dbTables).length"
+          color="neutral"
+          variant="subtle"
+          icon="i-lucide-table"
+          :title="tableHint"
+          description="勾选上一步的数据库，再点「加载表列表」。"
+        />
+        <div v-for="(tables, db) in dbTables" :key="db" class="mb-5 last:mb-0 border-s-2 border-primary ps-3">
+          <div class="flex items-center gap-2 mb-3">
+            <UCheckbox
+              :model-value="isDbAllChecked(db)"
+              :indeterminate="isDbPartial(db)"
+              @update:model-value="toggleDbGroup(db, $event === true)"
+            />
+            <span class="font-semibold">{{ db }}</span>
+            <span class="text-xs text-muted">({{ tables.length }} 张表)</span>
+          </div>
+          <UCheckboxGroup
+            :model-value="selectedTables[db] || []"
+            :items="tableItems(db)"
+            variant="card"
+            orientation="horizontal"
+            :ui="{ fieldset: 'grid grid-cols-2 md:grid-cols-3 gap-2' }"
+            @update:model-value="selectedTables[db] = $event"
+          />
         </div>
-      </div>
-      <div class="card-body">
-        <div class="toolbar" style="border:0;padding:0 0 8px;background:transparent">
+      </UCard>
+
+      <UCard v-if="job" class="mt-3">
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <strong>同步进度</strong>
+            <div class="flex flex-wrap gap-2">
+              <UButton v-if="job.status === 'running'" color="warning" @click="control('pause')">暂停</UButton>
+              <UButton v-if="job.status === 'paused'" @click="control('resume')">继续</UButton>
+              <UButton v-if="job.status === 'running' || job.status === 'paused'" color="error" @click="stopSync">停止</UButton>
+            </div>
+          </div>
+        </template>
+        <div class="flex items-center justify-between gap-3 mb-3">
           <div>{{ job.message }}</div>
-          <div class="hint">{{ job.finishedTables }} / {{ job.totalTables }}</div>
+          <div class="text-xs text-muted">{{ job.finishedTables }} / {{ job.totalTables }}</div>
         </div>
-        <div class="progress">
-          <div :style="{ width: percent + '%', background: barColor }">{{ percent }}%</div>
-        </div>
-        <table class="mt-3">
-          <thead>
-            <tr>
-              <th>数据库</th>
-              <th>表名</th>
-              <th>状态</th>
-              <th>行数</th>
-              <th>耗时</th>
-              <th>消息</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in job.results" :key="row.databaseName + '.' + row.tableName">
-              <td>{{ row.databaseName }}</td>
-              <td>{{ row.tableName }}</td>
-              <td :class="row.success ? 'status ok' : 'status bad'">{{ row.success ? '✓ 成功' : '✗ 失败' }}</td>
-              <td>{{ row.rowsCopied }}</td>
-              <td>{{ row.timeMs > 0 ? row.timeMs + 'ms' : '-' }}</td>
-              <td>{{ row.message }}</td>
-            </tr>
-            <tr v-for="row in job.runningTables" :key="'r-' + row.databaseName + '.' + row.tableName">
-              <td>{{ row.databaseName }}</td>
-              <td>{{ row.tableName }}</td>
-              <td>同步中...</td>
-              <td>{{ row.rowsCopied }}</td>
-              <td>-</td>
-              <td>{{ job.status === 'paused' ? '已暂停' : '进行中' }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+        <UProgress :model-value="percent" :color="progressColor" size="lg" status />
+        <UTable class="mt-4" :data="jobRows" :columns="jobColumns">
+          <template #status-cell="{ row }">
+            <UBadge :color="row.original.statusColor" variant="subtle">{{ row.original.status }}</UBadge>
+          </template>
+        </UTable>
+      </UCard>
 
-    <div v-if="modalOpen" class="modal-mask" @click="modalOpen = false">
-      <form class="modal" @click.stop @submit.prevent="confirmSave">
-        <h3>保存常用账号</h3>
-        <label class="field">
-          账号名称
-          <input v-model="accountName" autofocus>
-        </label>
-        <p class="hint">将保存当前卡片里的主机、端口、用户名和密码。</p>
-        <div class="inline" style="justify-content:flex-end;margin-top:16px">
-          <button class="btn-ghost" type="button" @click="modalOpen = false">取消</button>
-          <button class="btn-brand" type="submit">保存</button>
-        </div>
-      </form>
+      <UModal
+        v-model:open="modalOpen"
+        title="保存常用账号"
+        description="将保存当前卡片里的主机、端口、用户名和密码。"
+      >
+        <template #body>
+          <UFormField label="账号名称">
+            <UInput v-model="accountName" autofocus class="w-full" />
+          </UFormField>
+        </template>
+        <template #footer="{ close }">
+          <div class="flex justify-end gap-2 w-full">
+            <UButton color="neutral" variant="outline" @click="close()">取消</UButton>
+            <UButton @click="confirmSave">保存</UButton>
+          </div>
+        </template>
+      </UModal>
+
+      <UModal v-model:open="confirmOpen" :title="confirmTitle" :description="confirmDesc">
+        <template #footer>
+          <div class="flex justify-end gap-2 w-full">
+            <UButton color="neutral" variant="outline" @click="resolveConfirm(false)">取消</UButton>
+            <UButton :color="confirmColor" @click="resolveConfirm(true)">确认</UButton>
+          </div>
+        </template>
+      </UModal>
     </div>
-  </div>
+  </UApp>
 </template>
 
 <script setup lang="ts">
-import ConnectionFields from "./components/ConnectionFields.vue";
-
-type DbConfig = { host: string; port: number; username: string; password: string };
-type DbAccount = DbConfig & { id: string; name: string };
-type TableInfo = { tableName: string; rowCount: number };
-type SyncJob = {
-  id: string;
-  status: "running" | "paused" | "success" | "failed" | "stopped";
-  message: string;
-  totalTables: number;
-  finishedTables: number;
-  runningTables: { databaseName: string; tableName: string; rowsCopied: number }[];
-  results: { databaseName: string; tableName: string; success: boolean; rowsCopied: number; timeMs: number; message: string }[];
-};
+import type { DbAccount, DbConfig, Side, SyncJob, TableInfo, ToastColor } from "~/types/db";
+import { jobColumns, useSyncJob } from "~/composables/useSyncJob";
 
 const steps = [
-  { value: 1, label: "配置连接" },
-  { value: 2, label: "选择数据库" },
-  { value: 3, label: "选择表" },
-  { value: 4, label: "执行同步" },
+  { value: 1, title: "配置连接", icon: "i-lucide-plug" },
+  { value: 2, title: "选择数据库", icon: "i-lucide-database" },
+  { value: 3, title: "选择表", icon: "i-lucide-table" },
+  { value: 4, title: "执行同步", icon: "i-lucide-refresh-cw" },
+];
+const parallelItems = [
+  { label: "1 张表", value: 1 },
+  { label: "2 张表", value: 2 },
+  { label: "4 张表", value: 4 },
+  { label: "8 张表", value: 8 },
+];
+const batchItems = [
+  { label: "500 行", value: 500 },
+  { label: "1000 行", value: 1000 },
+  { label: "2000 行", value: 2000 },
+  { label: "5000 行", value: 5000 },
 ];
 
-const accounts = ref<DbAccount[]>([]);
+const toast = useToast();
+function notify(title: string, color: ToastColor = "error", description?: string) {
+  toast.add({ title, description, color });
+}
+
+const { confirmOpen, confirmTitle, confirmDesc, confirmColor, askConfirm, resolveConfirm } = useConfirm();
+const { accounts, loadAccounts } = await useAccounts();
+const { job, syncing, percent, progressColor, jobRows, beginJob, attachJob, failStart, control } = useSyncJob(notify);
+
 const source = ref<DbConfig>({ host: "192.168.124.200", port: 3306, username: "root", password: "" });
 const target = ref<DbConfig>({ host: "127.0.0.1", port: 3306, username: "root", password: "" });
 const sourceAccountId = ref("");
@@ -222,45 +208,33 @@ const selectedTables = ref<Record<string, string[]>>({});
 const tableHint = ref("还没有表列表");
 const parallelism = ref(1);
 const batchSize = ref(1000);
-const job = ref<SyncJob | null>(null);
-const jobId = ref("");
-const syncing = ref(false);
 const modalOpen = ref(false);
-const modalSide = ref<"source" | "target">("source");
+const modalSide = ref<Side>("source");
 const accountName = ref("");
 
 const selectedTableCount = computed(() =>
   Object.values(selectedTables.value).reduce((sum, tables) => sum + tables.length, 0)
 );
-const percent = computed(() =>
-  job.value && job.value.totalTables ? Math.round((job.value.finishedTables * 100) / job.value.totalTables) : 0
-);
-const barColor = computed(() => {
-  const status = job.value?.status;
-  if (status === "paused") return "#f59e0b";
-  if (status === "success") return "#10b981";
-  if (status === "failed") return "#ef4444";
-  if (status === "stopped") return "#64748b";
-  return "#00dc82";
-});
 
-function statusClass(text: string) {
-  if (text.includes("成功")) return "ok";
-  if (text.includes("失败") || text.startsWith("✗")) return "bad";
-  return "";
+function configOf(side: Side) {
+  return side === "source" ? source.value : target.value;
 }
 
-const { data: accountRes } = await useFetch<{ success: boolean; data: DbAccount[] }>("/api/accounts");
-if (accountRes.value?.success) {
-  accounts.value = accountRes.value.data || [];
+function accountIdOf(side: Side) {
+  return side === "source" ? sourceAccountId.value : targetAccountId.value;
 }
 
-async function loadAccounts() {
-  const res = await $fetch<{ success: boolean; data: DbAccount[] }>("/api/accounts");
-  if (res.success) accounts.value = res.data || [];
+function setAccountId(side: Side, id: string) {
+  if (side === "source") sourceAccountId.value = id;
+  else targetAccountId.value = id;
 }
 
-function applyAccount(side: "source" | "target", id: string) {
+function setStatus(side: Side, text: string) {
+  if (side === "source") sourceStatus.value = text;
+  else targetStatus.value = text;
+}
+
+function applyAccount(side: Side, id: string) {
   const account = accounts.value.find((item) => item.id === id);
   if (!account) return;
   const next = { host: account.host, port: account.port, username: account.username, password: account.password || "" };
@@ -271,14 +245,46 @@ function applyAccount(side: "source" | "target", id: string) {
 watch(sourceAccountId, (id) => applyAccount("source", id));
 watch(targetAccountId, (id) => applyAccount("target", id));
 
-function openSave(side: "source" | "target") {
-  const config = side === "source" ? source.value : target.value;
+function tableItems(db: string) {
+  return (dbTables.value[db] || []).map((item) => ({
+    label: item.tableName,
+    description: `${item.rowCount} 行`,
+    value: item.tableName,
+  }));
+}
+
+function isDbAllChecked(db: string) {
+  const tables = dbTables.value[db] || [];
+  return tables.length > 0 && (selectedTables.value[db] || []).length === tables.length;
+}
+
+function isDbPartial(db: string) {
+  const selected = (selectedTables.value[db] || []).length;
+  const total = (dbTables.value[db] || []).length;
+  return selected > 0 && selected < total;
+}
+
+function toggleDbGroup(db: string, checked: boolean) {
+  selectedTables.value[db] = checked ? (dbTables.value[db] || []).map((item) => item.tableName) : [];
+}
+
+function selectAllTables() {
+  selectedTables.value = Object.fromEntries(
+    Object.entries(dbTables.value).map(([db, tables]) => [db, tables.map((item) => item.tableName)])
+  );
+}
+
+function clearTables() {
+  selectedTables.value = Object.fromEntries(Object.keys(dbTables.value).map((db) => [db, []]));
+}
+
+function openSave(side: Side) {
+  const config = configOf(side);
   if (!config.host || !config.username) {
-    alert("请先填写主机地址和用户名");
+    notify("请先填写主机地址和用户名", "warning");
     return;
   }
-  const existingId = side === "source" ? sourceAccountId.value : targetAccountId.value;
-  const existing = accounts.value.find((item) => item.id === existingId);
+  const existing = accounts.value.find((item) => item.id === accountIdOf(side));
   modalSide.value = side;
   accountName.value = existing ? existing.name : `${config.username}@${config.host}:${config.port}`;
   modalOpen.value = true;
@@ -287,75 +293,69 @@ function openSave(side: "source" | "target") {
 async function confirmSave() {
   const name = accountName.value.trim();
   if (!name) {
-    alert("账号名称不能为空");
+    notify("账号名称不能为空", "warning");
     return;
   }
-  const config = modalSide.value === "source" ? source.value : target.value;
-  const existingId = modalSide.value === "source" ? sourceAccountId.value : targetAccountId.value;
+  const config = configOf(modalSide.value);
   const res = await $fetch<{ success: boolean; message?: string; data?: DbAccount }>("/api/accounts", {
     method: "POST",
-    body: { id: existingId || null, name, ...config },
+    body: { id: accountIdOf(modalSide.value) || null, name, ...config },
   });
   if (!res.success || !res.data) {
-    alert(res.message || "保存失败");
+    notify(res.message || "保存失败");
     return;
   }
   modalOpen.value = false;
   await loadAccounts();
-  if (modalSide.value === "source") sourceAccountId.value = res.data.id;
-  else targetAccountId.value = res.data.id;
+  setAccountId(modalSide.value, res.data.id);
+  notify("账号已保存", "success");
 }
 
-async function deleteAccount(side: "source" | "target") {
-  const id = side === "source" ? sourceAccountId.value : targetAccountId.value;
+async function deleteAccount(side: Side) {
+  const id = accountIdOf(side);
   const account = accounts.value.find((item) => item.id === id);
   if (!id) {
-    alert("请先选择要删除的常用账号");
+    notify("请先选择要删除的常用账号", "warning");
     return;
   }
-  if (!confirm(`确认删除常用账号「${account ? account.name : id}」？`)) return;
+  const ok = await askConfirm("删除常用账号", `确认删除常用账号「${account ? account.name : id}」？`, "error");
+  if (!ok) return;
   const res = await $fetch<{ success: boolean; message?: string }>(`/api/accounts/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
   if (!res.success) {
-    alert(res.message || "删除失败");
+    notify(res.message || "删除失败");
     return;
   }
-  if (side === "source") sourceAccountId.value = "";
-  else targetAccountId.value = "";
+  setAccountId(side, "");
   await loadAccounts();
+  notify("账号已删除", "success");
 }
 
-async function testConnection(side: "source" | "target") {
-  const config = side === "source" ? source.value : target.value;
-  if (side === "source") sourceStatus.value = "测试中...";
-  else targetStatus.value = "测试中...";
+async function testConnection(side: Side) {
+  setStatus(side, "测试中...");
   const res = await $fetch<{ success: boolean; message?: string }>("/api/test-connection", {
     method: "POST",
-    body: config,
+    body: configOf(side),
   });
   if (!res.success) {
-    const text = `✗ ${res.message || "连接失败"}`;
-    if (side === "source") sourceStatus.value = text;
-    else targetStatus.value = text;
+    setStatus(side, `✗ ${res.message || "连接失败"}`);
+    notify(res.message || "连接失败");
     return;
   }
-  if (side === "source") {
-    sourceStatus.value = "✓ 连接成功";
-    step.value = 2;
-    const dbs = await $fetch<{ success: boolean; data: string[] }>("/api/databases", {
-      method: "POST",
-      body: config,
-    });
-    if (dbs.success) databases.value = dbs.data || [];
-  } else {
-    targetStatus.value = "✓ 连接成功";
-  }
+  setStatus(side, "✓ 连接成功");
+  if (side !== "source") return;
+  step.value = 2;
+  const dbs = await $fetch<{ success: boolean; data: string[] }>("/api/databases", {
+    method: "POST",
+    body: configOf(side),
+  });
+  if (dbs.success) databases.value = dbs.data || [];
 }
 
 async function loadTables() {
   if (!selectedDbs.value.length) {
-    alert("请至少选择一个数据库");
+    notify("请至少选择一个数据库", "warning");
     return;
   }
   tableHint.value = "正在加载表列表";
@@ -367,63 +367,31 @@ async function loadTables() {
   if (!res.success || !res.data) {
     tableHint.value = res.message || "加载失败";
     dbTables.value = {};
+    notify(res.message || "加载失败");
     return;
   }
   dbTables.value = res.data;
-  const next: Record<string, string[]> = {};
-  Object.entries(res.data).forEach(([db, tables]) => {
-    next[db] = tables.map((item) => item.tableName);
-  });
-  selectedTables.value = next;
+  selectedTables.value = Object.fromEntries(
+    Object.entries(res.data).map(([db, tables]) => [db, tables.map((item) => item.tableName)])
+  );
   tableHint.value = "";
-}
-
-function isDbAllChecked(db: string) {
-  const tables = dbTables.value[db] || [];
-  return tables.length > 0 && (selectedTables.value[db] || []).length === tables.length;
-}
-
-function toggleDbGroup(db: string, checked: boolean) {
-  selectedTables.value[db] = checked ? (dbTables.value[db] || []).map((item) => item.tableName) : [];
-}
-
-function selectAllTables() {
-  const next: Record<string, string[]> = {};
-  Object.entries(dbTables.value).forEach(([db, tables]) => {
-    next[db] = tables.map((item) => item.tableName);
-  });
-  selectedTables.value = next;
-}
-
-function clearTables() {
-  selectedTables.value = Object.fromEntries(Object.keys(dbTables.value).map((db) => [db, []]));
 }
 
 async function startSync() {
   const dbTableMap = Object.fromEntries(Object.entries(selectedTables.value).filter(([, tables]) => tables.length));
   const dbCount = Object.keys(dbTableMap).length;
   if (!selectedTableCount.value) {
-    alert("请至少选择一个表");
+    notify("请至少选择一个表", "warning");
     return;
   }
-  if (
-    !confirm(
-      `确认将 ${dbCount} 个数据库中的 ${selectedTableCount.value} 张表同步到目标服务器吗？\n并行 ${parallelism.value} 张表，每批 ${batchSize.value} 行。\n目标库不存在将自动创建，目标表将被删除并重建！`
-    )
-  ) {
-    return;
-  }
+  const ok = await askConfirm(
+    "确认开始同步",
+    `将把 ${dbCount} 个数据库中的 ${selectedTableCount.value} 张表同步到目标服务器。并行 ${parallelism.value} 张表，每批 ${batchSize.value} 行。目标库不存在将自动创建，目标表将被删除并重建。`,
+    "error"
+  );
+  if (!ok) return;
   step.value = 4;
-  syncing.value = true;
-  job.value = {
-    id: "",
-    status: "running",
-    message: "正在启动同步任务...",
-    totalTables: selectedTableCount.value,
-    finishedTables: 0,
-    runningTables: [],
-    results: [],
-  };
+  beginJob(selectedTableCount.value);
   const res = await $fetch<{ success: boolean; message?: string; jobId?: string; data?: SyncJob }>("/api/sync", {
     method: "POST",
     body: {
@@ -435,51 +403,17 @@ async function startSync() {
     },
   });
   if (!res.success) {
-    syncing.value = false;
-    alert(res.message || "启动同步失败");
+    failStart();
+    notify(res.message || "启动同步失败");
     return;
   }
-  jobId.value = res.jobId || "";
-  if (res.data) job.value = res.data;
+  attachJob(res.jobId || "", res.data);
 }
 
-async function poll() {
-  if (!jobId.value || !syncing.value) return;
-  const res = await $fetch<{ success: boolean; data?: SyncJob }>(`/api/sync/${encodeURIComponent(jobId.value)}`);
-  if (!res.success || !res.data) return;
-  job.value = res.data;
-  if (["success", "failed", "stopped"].includes(res.data.status)) {
-    syncing.value = false;
-    if (res.data.status === "failed") alert(res.data.message || "同步失败");
-  }
-}
-
-async function control(action: "pause" | "resume" | "stop") {
-  if (!jobId.value) return;
-  if (action === "stop" && !confirm("确认停止同步？当前表会在本批提交后中断，目标表可能不完整，剩余表将取消。")) {
-    return;
-  }
-  const res = await $fetch<{ success: boolean; message?: string; data?: SyncJob }>(
-    `/api/sync/${encodeURIComponent(jobId.value)}/${action}`,
-    { method: "POST" }
-  );
-  if (!res.success || !res.data) {
-    alert(res.message || "操作失败");
-    return;
-  }
-  job.value = res.data;
+async function stopSync() {
+  const ok = await askConfirm("停止同步", "当前表会在本批提交后中断，目标表可能不完整，剩余表将取消。", "error");
+  if (ok) await control("stop");
 }
 
 onMounted(loadAccounts);
-let timer: ReturnType<typeof setInterval> | null = null;
-watch([jobId, syncing], () => {
-  if (timer) clearInterval(timer);
-  if (jobId.value && syncing.value) {
-    poll();
-    timer = setInterval(poll, 800);
-  }
-});
-onUnmounted(() => {
-  if (timer) clearInterval(timer);
-});
 </script>
