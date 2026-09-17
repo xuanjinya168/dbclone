@@ -1,3 +1,5 @@
+// POST /api/sync/:id/pause|resume|stop
+// 文件路径里的 [id] [action] 就是路由参数，Nuxt 会自动解析。
 export default defineEventHandler(async (event) => {
   const id = getRouterParam(event, "id") || "";
   const action = getRouterParam(event, "action") || "";

@@ -1,6 +1,7 @@
 import type { TableColumn } from "@nuxt/ui";
 import type { SyncJob, JobRow, ToastColor } from "~/types/db";
 
+/** 这三种状态表示任务已经结束，应该停掉轮询 */
 const TERMINAL = new Set(["success", "failed", "stopped"]);
 
 export const jobColumns: TableColumn<JobRow>[] = [
@@ -12,7 +13,14 @@ export const jobColumns: TableColumn<JobRow>[] = [
   { accessorKey: "message", header: "消息" },
 ];
 
-export function useSyncJob(notify: (title: string, color?: ToastColor) => void) {
+/**
+ * 同步任务的前端状态机：启动、轮询进度、暂停/继续/停止。
+ *
+ * 注意：第一次同步结束后再点「开始同步」，必须先清空旧 jobId。
+ * 否则 watch 会拿着旧任务去轮询，旧任务已是 success，会立刻把 syncing 打回 false，
+ * 新任务看起来就像「点了没反应」。
+ */
+export function useSyncJob(onNotify: (title: string, color?: ToastColor) => void) {
   const job = ref<SyncJob | null>(null);
   const jobId = ref("");
   const syncing = ref(false);
@@ -63,6 +71,7 @@ export function useSyncJob(notify: (title: string, color?: ToastColor) => void) 
     }
   }
 
+  /** 先切断旧轮询，再进入「启动中」，避免旧任务结果盖住新任务 */
   function beginJob(totalTables: number) {
     stopPolling();
     jobId.value = "";
@@ -91,12 +100,13 @@ export function useSyncJob(notify: (title: string, color?: ToastColor) => void) 
     const id = jobId.value;
     if (!id || !syncing.value) return;
     const res = await $fetch<{ success: boolean; data?: SyncJob }>(`/api/sync/${encodeURIComponent(id)}`);
+    // 请求回来时用户可能已开了新任务，对不上就丢掉这份结果
     if (!res.success || !res.data || jobId.value !== id || !syncing.value) return;
     job.value = res.data;
     if (!TERMINAL.has(res.data.status)) return;
     syncing.value = false;
-    if (res.data.status === "failed") notify(res.data.message || "同步失败");
-    else if (res.data.status === "success") notify("同步完成", "success");
+    if (res.data.status === "failed") onNotify(res.data.message || "同步失败");
+    else if (res.data.status === "success") onNotify("同步完成", "success");
   }
 
   async function control(action: "pause" | "resume" | "stop") {
@@ -106,13 +116,14 @@ export function useSyncJob(notify: (title: string, color?: ToastColor) => void) 
       { method: "POST" }
     );
     if (!res.success || !res.data) {
-      notify(res.message || "操作失败");
+      onNotify(res.message || "操作失败");
       return false;
     }
     job.value = res.data;
     return true;
   }
 
+  // 有任务 id 且正在同步时，每 800ms 拉一次进度
   watch([jobId, syncing], () => {
     stopPolling();
     if (jobId.value && syncing.value) {

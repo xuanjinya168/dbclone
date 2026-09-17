@@ -44,6 +44,10 @@
 </template>
 
 <script setup lang="ts">
+/**
+ * 连接表单（账号下拉 + 主机/端口/用户名/密码）。
+ * 自己不存业务状态，通过 v-model:config / v-model:account-id 把改动抛给父组件。
+ */
 import type { DbAccount, DbConfig } from "~/types/db";
 
 const props = defineProps<{
@@ -63,6 +67,7 @@ const accountItems = computed(() =>
   props.accounts.map((account) => ({ label: account.name, value: account.id }))
 );
 
+// 每次只改一个字段，但必须整份 config 抛出去，父组件的 v-model 才能更新
 function patch(partial: Partial<DbConfig>) {
   emit("update:config", { ...props.config, ...partial });
 }

@@ -24,6 +24,10 @@
 </template>
 
 <script setup lang="ts">
+/**
+ * 源库 / 目标库共用的一张卡片：标题 + 连接表单 + 测试连接。
+ * 页面上两张卡只是 title / icon / 按钮颜色不同，所以抽出来避免复制粘贴。
+ */
 import type { DbAccount, DbConfig } from "~/types/db";
 
 withDefaults(

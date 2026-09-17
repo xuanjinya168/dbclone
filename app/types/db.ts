@@ -1,5 +1,7 @@
+/** 页面上的左右两张连接卡片：源库 / 目标库 */
 export type Side = "source" | "target";
 
+/** 连 MySQL 所需的最小配置，对应表单里的四个输入框 */
 export type DbConfig = {
   host: string;
   port: number;
@@ -7,16 +9,19 @@ export type DbConfig = {
   password: string;
 };
 
+/** 本地保存的常用账号 = 连接配置 + 展示名 */
 export type DbAccount = DbConfig & {
   id: string;
   name: string;
 };
 
+/** 某个库里的一张表，行数只作参考（information_schema 可能不准） */
 export type TableInfo = {
   tableName: string;
   rowCount: number;
 };
 
+/** 后端同步任务快照，前端轮询 /api/sync/:id 拿到的就是这个结构 */
 export type SyncJob = {
   id: string;
   status: "running" | "paused" | "success" | "failed" | "stopped";
@@ -34,6 +39,7 @@ export type SyncJob = {
   }[];
 };
 
+/** 进度表格一行。把「已完成 + 正在跑」拼成同一张表方便展示 */
 export type JobRow = {
   key: string;
   databaseName: string;

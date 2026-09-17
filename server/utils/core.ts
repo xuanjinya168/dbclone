@@ -1,3 +1,12 @@
+/**
+ * 服务端业务核心。API 文件只做路由，真正连库、同步、存账号都在这里。
+ *
+ * 同步模型：
+ * 1. startSync 创建 job，丢进内存 Map，立刻返回 jobId（不阻塞 HTTP）
+ * 2. setImmediate 里用 N 个 worker 并行 copy 表
+ * 3. 前端拿 jobId 轮询 getJob 看进度
+ * 4. 同一时刻只允许一个 running/paused 任务（activeJobId）
+ */
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -5,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 
 const SYSTEM_DBS = new Set(["information_schema", "mysql", "performance_schema", "sys"]);
+// 连接池按 host:port:user:database 复用，避免每张表都新建连接
 const pools = new Map<string, mysql.Pool>();
 const jobs = new Map<string, SyncJobState>();
 let activeJobId: string | null = null;
@@ -216,6 +226,7 @@ function deleteAccount(id: string) {
   return { success: true, message: "已删除" };
 }
 
+/** 给前端的只读快照。running 是 Map，这里转成数组方便 JSON 序列化 */
 function snapshot(job: SyncJobState) {
   return {
     id: job.id,
@@ -325,6 +336,10 @@ function stopError() {
   return error;
 }
 
+/**
+ * 单表覆盖同步：目标先 DROP 再按源库 CREATE，再按 batchSize 分批 INSERT。
+ * 每写完一批检查一次暂停/停止，所以点停止不会在语句中间硬切。
+ */
 async function copyTable(
   sourceCfg: Partial<DbConfig>,
   targetCfg: Partial<DbConfig>,
@@ -515,6 +530,7 @@ async function runJob(
   activeJobId = null;
 }
 
+/** HTTP 立刻返回 jobId；真正跑表放在 setImmediate，避免请求一直挂起 */
 function startSync(payload: {
   dbTableMap?: Record<string, string[]>;
   parallelism?: number;

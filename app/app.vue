@@ -163,8 +163,15 @@
 </template>
 
 <script setup lang="ts">
+/**
+ * 同步工具首页。
+ * 流程：配连接 → 测源库拿到库列表 → 勾库加载表 → 勾表后启动同步并轮询进度。
+ * 页面只做编排；账号、确认框、任务轮询分别在 composables 里。
+ *
+ * 提示：这里有 await useAccounts()，不要再用 function 声明和自动导入重名的函数
+ *（例如 function notify），编译器会报 Identifier has already been declared。
+ */
 import type { DbAccount, DbConfig, Side, SyncJob, TableInfo, ToastColor } from "~/types/db";
-import { jobColumns, useSyncJob } from "~/composables/useSyncJob";
 
 const steps = [
   { value: 1, title: "配置连接", icon: "i-lucide-plug" },
@@ -186,13 +193,14 @@ const batchItems = [
 ];
 
 const toast = useToast();
-function notify(title: string, color: ToastColor = "error", description?: string) {
+// 用 const 箭头函数，避免和 <script setup> + await 的预声明冲突
+const showToast = (title: string, color: ToastColor = "error", description?: string) => {
   toast.add({ title, description, color });
-}
+};
 
 const { confirmOpen, confirmTitle, confirmDesc, confirmColor, askConfirm, resolveConfirm } = useConfirm();
 const { accounts, loadAccounts } = await useAccounts();
-const { job, syncing, percent, progressColor, jobRows, beginJob, attachJob, failStart, control } = useSyncJob(notify);
+const { job, syncing, percent, progressColor, jobRows, beginJob, attachJob, failStart, control } = useSyncJob(showToast);
 
 const source = ref<DbConfig>({ host: "192.168.124.200", port: 3306, username: "root", password: "" });
 const target = ref<DbConfig>({ host: "127.0.0.1", port: 3306, username: "root", password: "" });
@@ -216,6 +224,7 @@ const selectedTableCount = computed(() =>
   Object.values(selectedTables.value).reduce((sum, tables) => sum + tables.length, 0)
 );
 
+// 源/目标两套状态结构一样，用 side 取值，避免 if/else 复制四遍
 function configOf(side: Side) {
   return side === "source" ? source.value : target.value;
 }
@@ -234,6 +243,7 @@ function setStatus(side: Side, text: string) {
   else targetStatus.value = text;
 }
 
+/** 下拉选中常用账号后，把该账号的连接信息填进对应卡片 */
 function applyAccount(side: Side, id: string) {
   const account = accounts.value.find((item) => item.id === id);
   if (!account) return;
@@ -245,6 +255,7 @@ function applyAccount(side: Side, id: string) {
 watch(sourceAccountId, (id) => applyAccount("source", id));
 watch(targetAccountId, (id) => applyAccount("target", id));
 
+/** 把后端的表列表转成 UCheckboxGroup 需要的 { label, value } */
 function tableItems(db: string) {
   return (dbTables.value[db] || []).map((item) => ({
     label: item.tableName,
@@ -278,10 +289,11 @@ function clearTables() {
   selectedTables.value = Object.fromEntries(Object.keys(dbTables.value).map((db) => [db, []]));
 }
 
+/** 打开「保存常用账号」弹窗，默认名用 user@host:port */
 function openSave(side: Side) {
   const config = configOf(side);
   if (!config.host || !config.username) {
-    notify("请先填写主机地址和用户名", "warning");
+    showToast("请先填写主机地址和用户名", "warning");
     return;
   }
   const existing = accounts.value.find((item) => item.id === accountIdOf(side));
@@ -293,7 +305,7 @@ function openSave(side: Side) {
 async function confirmSave() {
   const name = accountName.value.trim();
   if (!name) {
-    notify("账号名称不能为空", "warning");
+    showToast("账号名称不能为空", "warning");
     return;
   }
   const config = configOf(modalSide.value);
@@ -302,20 +314,20 @@ async function confirmSave() {
     body: { id: accountIdOf(modalSide.value) || null, name, ...config },
   });
   if (!res.success || !res.data) {
-    notify(res.message || "保存失败");
+    showToast(res.message || "保存失败");
     return;
   }
   modalOpen.value = false;
   await loadAccounts();
   setAccountId(modalSide.value, res.data.id);
-  notify("账号已保存", "success");
+  showToast("账号已保存", "success");
 }
 
 async function deleteAccount(side: Side) {
   const id = accountIdOf(side);
   const account = accounts.value.find((item) => item.id === id);
   if (!id) {
-    notify("请先选择要删除的常用账号", "warning");
+    showToast("请先选择要删除的常用账号", "warning");
     return;
   }
   const ok = await askConfirm("删除常用账号", `确认删除常用账号「${account ? account.name : id}」？`, "error");
@@ -324,14 +336,15 @@ async function deleteAccount(side: Side) {
     method: "DELETE",
   });
   if (!res.success) {
-    notify(res.message || "删除失败");
+    showToast(res.message || "删除失败");
     return;
   }
   setAccountId(side, "");
   await loadAccounts();
-  notify("账号已删除", "success");
+  showToast("账号已删除", "success");
 }
 
+/** 源库测通后自动拉库列表，并推进到第 2 步 */
 async function testConnection(side: Side) {
   setStatus(side, "测试中...");
   const res = await $fetch<{ success: boolean; message?: string }>("/api/test-connection", {
@@ -340,7 +353,7 @@ async function testConnection(side: Side) {
   });
   if (!res.success) {
     setStatus(side, `✗ ${res.message || "连接失败"}`);
-    notify(res.message || "连接失败");
+    showToast(res.message || "连接失败");
     return;
   }
   setStatus(side, "✓ 连接成功");
@@ -355,7 +368,7 @@ async function testConnection(side: Side) {
 
 async function loadTables() {
   if (!selectedDbs.value.length) {
-    notify("请至少选择一个数据库", "warning");
+    showToast("请至少选择一个数据库", "warning");
     return;
   }
   tableHint.value = "正在加载表列表";
@@ -367,7 +380,7 @@ async function loadTables() {
   if (!res.success || !res.data) {
     tableHint.value = res.message || "加载失败";
     dbTables.value = {};
-    notify(res.message || "加载失败");
+    showToast(res.message || "加载失败");
     return;
   }
   dbTables.value = res.data;
@@ -377,11 +390,12 @@ async function loadTables() {
   tableHint.value = "";
 }
 
+/** 确认后 beginJob 清空旧任务，再 POST /api/sync；成功后 attachJob 才会开始轮询 */
 async function startSync() {
   const dbTableMap = Object.fromEntries(Object.entries(selectedTables.value).filter(([, tables]) => tables.length));
   const dbCount = Object.keys(dbTableMap).length;
   if (!selectedTableCount.value) {
-    notify("请至少选择一个表", "warning");
+    showToast("请至少选择一个表", "warning");
     return;
   }
   const ok = await askConfirm(
@@ -404,7 +418,7 @@ async function startSync() {
   });
   if (!res.success) {
     failStart();
-    notify(res.message || "启动同步失败");
+    showToast(res.message || "启动同步失败");
     return;
   }
   attachJob(res.jobId || "", res.data);
