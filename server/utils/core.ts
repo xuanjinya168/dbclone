@@ -12,6 +12,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
+import { chCommand, chInsert, chListDatabases, chListTables, chQuery, rewriteCreateTable } from "./clickhouse";
 
 const SYSTEM_DBS = new Set(["information_schema", "mysql", "performance_schema", "sys"]);
 // 连接池按 host:port:user:database 复用，避免每张表都新建连接
@@ -21,7 +22,10 @@ let activeJobId: string | null = null;
 
 const ACCOUNT_FILE = path.resolve(fileURLToPath(new URL("../../data/db-accounts.json", import.meta.url)));
 
+type Engine = "mysql" | "clickhouse";
+
 type DbConfig = {
+  engine: Engine;
   host: string;
   port: number;
   username: string;
@@ -44,6 +48,8 @@ type SyncResult = {
   message: string;
 };
 
+type SyncMode = "full" | "structure";
+
 type SyncJobState = {
   id: string;
   status: string;
@@ -53,14 +59,21 @@ type SyncJobState = {
   totalTables: number;
   parallelism: number;
   batchSize: number;
+  syncMode: SyncMode;
   running: Map<string, RunningTable>;
   results: SyncResult[];
 };
 
+function engineOf(config: Partial<DbConfig> = {}): Engine {
+  return config.engine === "clickhouse" ? "clickhouse" : "mysql";
+}
+
 function normalizeConfig(config: Partial<DbConfig> = {}): DbConfig {
+  const engine = engineOf(config);
   return {
+    engine,
     host: String(config.host || "").trim(),
-    port: Number(config.port || 3306),
+    port: Number(config.port || (engine === "clickhouse" ? 8123 : 3306)),
     username: String(config.username || "").trim(),
     password: config.password == null ? "" : String(config.password),
     database: config.database ? String(config.database) : undefined,
@@ -69,7 +82,7 @@ function normalizeConfig(config: Partial<DbConfig> = {}): DbConfig {
 
 function poolKey(config: Partial<DbConfig>) {
   const c = normalizeConfig(config);
-  return [c.host, c.port, c.username, c.database || ""].join(":");
+  return [c.engine, c.host, c.port, c.username, c.database || ""].join(":");
 }
 
 function getPool(config: Partial<DbConfig>) {
@@ -115,7 +128,12 @@ function fail(message: string) {
 
 async function testConnection(config: Partial<DbConfig>) {
   try {
-    await withConn(config, async (conn) => {
+    const c = normalizeConfig(config);
+    if (c.engine === "clickhouse") {
+      await chQuery(c, "SELECT 1");
+      return { success: true, message: "连接成功" };
+    }
+    await withConn(c, async (conn) => {
       await conn.query("SELECT 1");
     });
     return { success: true, message: "连接成功" };
@@ -125,7 +143,11 @@ async function testConnection(config: Partial<DbConfig>) {
 }
 
 async function listDatabases(config: Partial<DbConfig>) {
-  const rows = await withConn(config, async (conn) => {
+  const c = normalizeConfig(config);
+  if (c.engine === "clickhouse") {
+    return ok(await chListDatabases(c));
+  }
+  const rows = await withConn(c, async (conn) => {
     const [result] = await conn.query("SHOW DATABASES");
     return result as Record<string, string>[];
   });
@@ -138,6 +160,9 @@ async function listDatabases(config: Partial<DbConfig>) {
 
 async function listTables(config: Partial<DbConfig>) {
   const c = normalizeConfig(config);
+  if (c.engine === "clickhouse") {
+    return ok(await chListTables(c, c.database || ""));
+  }
   const rows = await withConn(c, async (conn) => {
     const [result] = await conn.query(
       "SELECT TABLE_NAME, TABLE_ROWS, ENGINE, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
@@ -198,11 +223,13 @@ function saveAccount(account: Record<string, unknown>) {
     throw new Error("请填写用户名");
   }
   const accounts = readAccounts();
+  const engine = account.engine === "clickhouse" ? "clickhouse" : "mysql";
   const item = {
     id: account.id || crypto.randomUUID(),
     name: String(account.name).trim(),
+    engine,
     host: String(account.host).trim(),
-    port: Number(account.port || 3306),
+    port: Number(account.port || (engine === "clickhouse" ? 8123 : 3306)),
     username: String(account.username).trim(),
     password: account.password == null ? "" : String(account.password),
   };
@@ -236,6 +263,7 @@ function snapshot(job: SyncJobState) {
     finishedTables: job.results.length,
     parallelism: job.parallelism,
     batchSize: job.batchSize,
+    syncMode: job.syncMode,
     stopRequested: job.stopRequested,
     runningTables: Array.from(job.running.values()).map((item) => Object.assign({}, item)),
     results: job.results.slice(),
@@ -276,16 +304,17 @@ async function awaitIfPaused(job: SyncJobState) {
   }
 }
 
-function createJob(parallelism: number, batchSize: number): SyncJobState {
+function createJob(parallelism: number, batchSize: number, syncMode: SyncMode): SyncJobState {
   return {
     id: crypto.randomUUID(),
     status: "running",
-    message: "准备开始同步",
+    message: syncMode === "structure" ? "准备同步表结构" : "准备开始同步",
     pauseRequested: false,
     stopRequested: false,
     totalTables: 0,
     parallelism,
     batchSize,
+    syncMode,
     running: new Map(),
     results: [],
   };
@@ -305,7 +334,12 @@ function normalizeBatchSize(n: number) {
 }
 
 async function ensureDatabase(config: Partial<DbConfig>, dbName: string) {
-  await withConn(config, async (conn) => {
+  const c = normalizeConfig(config);
+  if (c.engine === "clickhouse") {
+    await chCommand(c, "CREATE DATABASE IF NOT EXISTS `" + dbName + "`");
+    return;
+  }
+  await withConn(c, async (conn) => {
     await conn.query(
       "CREATE DATABASE IF NOT EXISTS `" + dbName + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci"
     );
@@ -337,10 +371,80 @@ function stopError() {
 }
 
 /**
- * 单表覆盖同步：目标先 DROP 再按源库 CREATE，再按 batchSize 分批 INSERT。
+ * ClickHouse→ClickHouse：用 SHOW CREATE TABLE 原样建表（含字段注释、表注释、日期类型、ENGINE/ORDER BY），
+ * 再按 JSONEachRow 分批拷数据，Date/DateTime 保持字符串往返。
+ */
+async function copyClickHouseTable(
+  sourceCfg: Partial<DbConfig>,
+  targetCfg: Partial<DbConfig>,
+  dbName: string,
+  tableName: string,
+  job: SyncJobState,
+  batchSize: number
+) {
+  const started = Date.now();
+  const source = normalizeConfig(sourceCfg);
+  const target = normalizeConfig(targetCfg);
+  const created = await chQuery<{ statement: string }>(
+    source,
+    "SHOW CREATE TABLE `" + dbName + "`.`" + tableName + "`"
+  );
+  const statement = created[0] && created[0].statement;
+  if (!statement) {
+    throw new Error("无法获取表 " + tableName + " 的创建语句");
+  }
+  await chCommand(target, "DROP TABLE IF EXISTS `" + dbName + "`.`" + tableName + "`");
+  await chCommand(target, rewriteCreateTable(statement, dbName, tableName));
+  if (job.syncMode === "structure") {
+    return {
+      databaseName: dbName,
+      tableName,
+      success: true,
+      message: "表结构已同步",
+      rowsCopied: 0,
+      timeMs: Date.now() - started,
+    };
+  }
+  const rows = await chQuery<Record<string, unknown>>(
+    source,
+    "SELECT * FROM `" + dbName + "`.`" + tableName + "`"
+  );
+  let batch: Record<string, unknown>[] = [];
+  let total = 0;
+  for (const row of rows) {
+    batch.push(row);
+    if (batch.length >= batchSize) {
+      await chInsert(target, dbName, tableName, batch);
+      total += batch.length;
+      batch = [];
+      const running = job.running.get(keyOf(dbName, tableName));
+      if (running) {
+        running.rowsCopied = total;
+        refreshMessage(job);
+      }
+      await handleControl(job);
+    }
+  }
+  if (batch.length) {
+    await chInsert(target, dbName, tableName, batch);
+    total += batch.length;
+  }
+  return {
+    databaseName: dbName,
+    tableName,
+    success: true,
+    message: "同步成功",
+    rowsCopied: total,
+    timeMs: Date.now() - started,
+  };
+}
+
+/**
+ * 单表覆盖同步：目标先 DROP 再按源库 CREATE。
+ * full 模式再按 batchSize 分批 INSERT；structure 模式到建表为止，目标表是空的。
  * 每写完一批检查一次暂停/停止，所以点停止不会在语句中间硬切。
  */
-async function copyTable(
+async function copyMysqlTable(
   sourceCfg: Partial<DbConfig>,
   targetCfg: Partial<DbConfig>,
   dbName: string,
@@ -356,6 +460,16 @@ async function copyTable(
     const createSql = await getCreateSql(source, tableName);
     await target.query("DROP TABLE IF EXISTS `" + tableName + "`");
     await target.query(createSql);
+    if (job.syncMode === "structure") {
+      return {
+        databaseName: dbName,
+        tableName,
+        success: true,
+        message: "表结构已同步",
+        rowsCopied: 0,
+        timeMs: Date.now() - started,
+      };
+    }
     const columns = await getColumns(source, dbName, tableName);
     if (!columns.length) {
       return { databaseName: dbName, tableName, success: true, message: "同步成功", rowsCopied: 0, timeMs: Date.now() - started };
@@ -439,7 +553,8 @@ async function syncOneTable(
   job.running.set(keyOf(dbName, tableName), { databaseName: dbName, tableName, rowsCopied: 0 });
   refreshMessage(job);
   try {
-    const result = await copyTable(sourceCfg, targetCfg, dbName, tableName, job, batchSize);
+    const copy = engineOf(sourceCfg) === "clickhouse" ? copyClickHouseTable : copyMysqlTable;
+    const result = await copy(sourceCfg, targetCfg, dbName, tableName, job, batchSize);
     job.running.delete(keyOf(dbName, tableName));
     job.results.push(result);
     refreshMessage(job);
@@ -524,7 +639,8 @@ async function runJob(
     job.message = "已停止，完成 " + job.results.length + " / " + job.totalTables + " 张表";
   } else {
     job.status = "success";
-    job.message = "同步完成，共 " + job.results.length + " 张表";
+    job.message =
+      (job.syncMode === "structure" ? "表结构同步完成，共 " : "同步完成，共 ") + job.results.length + " 张表";
   }
   job.running.clear();
   activeJobId = null;
@@ -535,6 +651,7 @@ function startSync(payload: {
   dbTableMap?: Record<string, string[]>;
   parallelism?: number;
   batchSize?: number;
+  syncMode?: SyncMode;
   sourceConfig?: Partial<DbConfig>;
   targetConfig?: Partial<DbConfig>;
 }) {
@@ -551,9 +668,18 @@ function startSync(payload: {
   if (!total) {
     throw new Error("请至少选择一张表");
   }
-  const job = createJob(normalizeParallelism(payload.parallelism || 1), normalizeBatchSize(payload.batchSize || 1000));
+  const srcEngine = engineOf(payload.sourceConfig);
+  const tgtEngine = engineOf(payload.targetConfig);
+  if (srcEngine !== tgtEngine) {
+    throw new Error("源库和目标库类型必须相同。当前支持 MySQL→MySQL 或 ClickHouse→ClickHouse");
+  }
+  const syncMode: SyncMode = payload.syncMode === "structure" ? "structure" : "full";
+  const job = createJob(normalizeParallelism(payload.parallelism || 1), normalizeBatchSize(payload.batchSize || 1000), syncMode);
   job.totalTables = total;
-  job.message = "共 " + total + " 张表，并行 " + job.parallelism + "，每批 " + job.batchSize + " 行";
+  job.message =
+    syncMode === "structure"
+      ? "共 " + total + " 张表，仅同步结构，并行 " + job.parallelism
+      : "共 " + total + " 张表，并行 " + job.parallelism + "，每批 " + job.batchSize + " 行";
   jobs.set(job.id, job);
   activeJobId = job.id;
   setImmediate(() => {

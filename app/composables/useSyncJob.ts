@@ -106,7 +106,9 @@ export function useSyncJob(onNotify: (title: string, color?: ToastColor) => void
     if (!TERMINAL.has(res.data.status)) return;
     syncing.value = false;
     if (res.data.status === "failed") onNotify(res.data.message || "同步失败");
-    else if (res.data.status === "success") onNotify("同步完成", "success");
+    else if (res.data.status === "success") {
+      onNotify(res.data.syncMode === "structure" ? "表结构同步完成" : "同步完成", "success");
+    }
   }
 
   async function control(action: "pause" | "resume" | "stop") {

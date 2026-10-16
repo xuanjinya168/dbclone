@@ -1,6 +1,6 @@
-# Nuxt Minimal Starter
+# DbClone
 
-Look at the [Nuxt documentation](https://nuxt.com/docs/getting-started/introduction) to learn more.
+同构数据库克隆。支持 MySQL→MySQL、ClickHouse→ClickHouse。目标表会被删除并按源库重建，可以只克隆表结构。
 
 ## Setup
 
@@ -73,3 +73,7 @@ bun run preview
 ```
 
 Check out the [deployment documentation](https://nuxt.com/docs/getting-started/deployment) for more information.
+
+## License
+
+[MIT](LICENSE)

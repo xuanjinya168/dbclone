@@ -1,9 +1,9 @@
 <template>
   <UApp>
-    <div class="max-w-5xl mx-auto px-5 py-8 pb-16">
-      <p class="text-xs font-bold tracking-widest text-primary mb-1.5">NUXT · VUE 3</p>
-      <h1 class="text-3xl font-semibold text-highlighted mb-1.5">MySQL 数据库同步工具</h1>
-      <p class="text-muted mb-6">按库勾选表后，将源库表结构与数据覆盖到目标库。目标表会被删除并重建。</p>
+    <div class="max-w-[90rem] mx-auto px-6 py-8 pb-16">
+      <p class="text-xs font-bold tracking-widest text-primary mb-1.5">库克隆</p>
+      <h1 class="text-3xl font-semibold text-highlighted mb-1.5">DbClone</h1>
+      <p class="text-muted mb-6">支持 MySQL→MySQL、ClickHouse→ClickHouse。按库勾选表后覆盖到目标库，可只同步表结构。目标表会被删除并重建。</p>
 
       <UStepper v-model="step" :items="steps" disabled class="w-full mb-6" />
 
@@ -27,7 +27,7 @@
           v-model:account-id="targetAccountId"
           :accounts="accounts"
           :status="targetStatus"
-          hint="目标库不存在时会自动创建，库名与源库相同。"
+          hint="目标库不存在时会自动创建，库名与源库相同。ClickHouse 会保留引擎、排序键、日期类型和字段/表注释。"
           @save="openSave('target')"
           @delete="deleteAccount('target')"
           @test="testConnection('target')"
@@ -59,7 +59,7 @@
           :items="databases"
           variant="card"
           orientation="horizontal"
-          :ui="{ fieldset: 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2' }"
+          :ui="{ fieldset: 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2' }"
         />
       </UCard>
 
@@ -74,9 +74,12 @@
               <UFormField label="每批" class="w-32">
                 <USelect v-model="batchSize" :items="batchItems" class="w-full" />
               </UFormField>
+              <UButton color="neutral" variant="outline" @click="expandAllDbs">全部展开</UButton>
+              <UButton color="neutral" variant="outline" @click="collapseAllDbs">全部收起</UButton>
               <UButton color="neutral" variant="outline" @click="selectAllTables">全选表</UButton>
               <UButton color="neutral" variant="outline" @click="clearTables">取消全选</UButton>
-              <UButton color="error" :disabled="!selectedTableCount || syncing" @click="startSync">开始同步</UButton>
+              <UButton color="neutral" :disabled="!selectedTableCount || syncing" @click="startSync('structure')">同步表结构</UButton>
+              <UButton color="error" :disabled="!selectedTableCount || syncing" @click="startSync('full')">同步结构和数据</UButton>
             </div>
           </div>
         </template>
@@ -95,15 +98,22 @@
               :indeterminate="isDbPartial(db)"
               @update:model-value="toggleDbGroup(db, $event === true)"
             />
-            <span class="font-semibold">{{ db }}</span>
-            <span class="text-xs text-muted">({{ tables.length }} 张表)</span>
+            <button type="button" class="flex items-center gap-1.5 min-w-0 text-left" @click="toggleDbCollapse(db)">
+              <UIcon
+                :name="isDbCollapsed(db) ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'"
+                class="size-4 text-muted shrink-0"
+              />
+              <span class="font-semibold">{{ db }}</span>
+              <span class="text-xs text-muted">({{ tables.length }} 张表，已选 {{ (selectedTables[db] || []).length }})</span>
+            </button>
           </div>
           <UCheckboxGroup
+            v-show="!isDbCollapsed(db)"
             :model-value="selectedTables[db] || []"
             :items="tableItems(db)"
             variant="card"
             orientation="horizontal"
-            :ui="{ fieldset: 'grid grid-cols-2 md:grid-cols-3 gap-2' }"
+            :ui="{ fieldset: 'grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2' }"
             @update:model-value="selectedTables[db] = $event"
           />
         </div>
@@ -112,7 +122,7 @@
       <UCard v-if="job" class="mt-3">
         <template #header>
           <div class="flex flex-wrap items-center justify-between gap-3">
-            <strong>同步进度</strong>
+            <strong>{{ job.syncMode === "structure" ? "表结构同步进度" : "同步进度" }}</strong>
             <div class="flex flex-wrap gap-2">
               <UButton v-if="job.status === 'running'" color="warning" @click="control('pause')">暂停</UButton>
               <UButton v-if="job.status === 'paused'" @click="control('resume')">继续</UButton>
@@ -202,8 +212,8 @@ const { confirmOpen, confirmTitle, confirmDesc, confirmColor, askConfirm, resolv
 const { accounts, loadAccounts } = await useAccounts();
 const { job, syncing, percent, progressColor, jobRows, beginJob, attachJob, failStart, control } = useSyncJob(showToast);
 
-const source = ref<DbConfig>({ host: "192.168.124.200", port: 3306, username: "root", password: "" });
-const target = ref<DbConfig>({ host: "127.0.0.1", port: 3306, username: "root", password: "" });
+const source = ref<DbConfig>({ engine: "mysql", host: "192.168.124.200", port: 3306, username: "root", password: "" });
+const target = ref<DbConfig>({ engine: "mysql", host: "127.0.0.1", port: 3306, username: "root", password: "" });
 const sourceAccountId = ref("");
 const targetAccountId = ref("");
 const sourceStatus = ref("");
@@ -213,6 +223,7 @@ const databases = ref<string[]>([]);
 const selectedDbs = ref<string[]>([]);
 const dbTables = ref<Record<string, TableInfo[]>>({});
 const selectedTables = ref<Record<string, string[]>>({});
+const collapsedDbs = ref<Record<string, boolean>>({});
 const tableHint = ref("还没有表列表");
 const parallelism = ref(1);
 const batchSize = ref(1000);
@@ -247,7 +258,13 @@ function setStatus(side: Side, text: string) {
 function applyAccount(side: Side, id: string) {
   const account = accounts.value.find((item) => item.id === id);
   if (!account) return;
-  const next = { host: account.host, port: account.port, username: account.username, password: account.password || "" };
+  const next = {
+    engine: account.engine === "clickhouse" ? "clickhouse" : "mysql",
+    host: account.host,
+    port: account.port,
+    username: account.username,
+    password: account.password || "",
+  } as DbConfig;
   if (side === "source") source.value = next;
   else target.value = next;
 }
@@ -277,6 +294,22 @@ function isDbPartial(db: string) {
 
 function toggleDbGroup(db: string, checked: boolean) {
   selectedTables.value[db] = checked ? (dbTables.value[db] || []).map((item) => item.tableName) : [];
+}
+
+function isDbCollapsed(db: string) {
+  return !!collapsedDbs.value[db];
+}
+
+function toggleDbCollapse(db: string) {
+  collapsedDbs.value[db] = !collapsedDbs.value[db];
+}
+
+function expandAllDbs() {
+  collapsedDbs.value = {};
+}
+
+function collapseAllDbs() {
+  collapsedDbs.value = Object.fromEntries(Object.keys(dbTables.value).map((db) => [db, true]));
 }
 
 function selectAllTables() {
@@ -387,20 +420,31 @@ async function loadTables() {
   selectedTables.value = Object.fromEntries(
     Object.entries(res.data).map(([db, tables]) => [db, tables.map((item) => item.tableName)])
   );
+  collapsedDbs.value = {};
   tableHint.value = "";
 }
 
 /** 确认后 beginJob 清空旧任务，再 POST /api/sync；成功后 attachJob 才会开始轮询 */
-async function startSync() {
+async function startSync(mode: "full" | "structure" = "full") {
   const dbTableMap = Object.fromEntries(Object.entries(selectedTables.value).filter(([, tables]) => tables.length));
   const dbCount = Object.keys(dbTableMap).length;
   if (!selectedTableCount.value) {
     showToast("请至少选择一个表", "warning");
     return;
   }
+  const srcEngine = source.value.engine === "clickhouse" ? "clickhouse" : "mysql";
+  const tgtEngine = target.value.engine === "clickhouse" ? "clickhouse" : "mysql";
+  if (srcEngine !== tgtEngine) {
+    showToast("源库和目标库类型必须相同。当前支持 MySQL→MySQL 或 ClickHouse→ClickHouse", "warning");
+    return;
+  }
+  const structureOnly = mode === "structure";
+  const engineLabel = srcEngine === "clickhouse" ? "ClickHouse" : "MySQL";
   const ok = await askConfirm(
-    "确认开始同步",
-    `将把 ${dbCount} 个数据库中的 ${selectedTableCount.value} 张表同步到目标服务器。并行 ${parallelism.value} 张表，每批 ${batchSize.value} 行。目标库不存在将自动创建，目标表将被删除并重建。`,
+    structureOnly ? "确认同步表结构" : "确认同步结构和数据",
+    structureOnly
+      ? `将把 ${dbCount} 个 ${engineLabel} 库中的 ${selectedTableCount.value} 张表的结构覆盖到目标。目标库不存在将自动创建，目标表将被删除并重建为空表，不会拷贝数据。`
+      : `将把 ${dbCount} 个 ${engineLabel} 库中的 ${selectedTableCount.value} 张表同步到目标。并行 ${parallelism.value} 张表，每批 ${batchSize.value} 行。目标库不存在将自动创建，目标表将被删除并重建。`,
     "error"
   );
   if (!ok) return;
@@ -414,6 +458,7 @@ async function startSync() {
       dbTableMap,
       parallelism: parallelism.value,
       batchSize: batchSize.value,
+      syncMode: mode,
     },
   });
   if (!res.success) {

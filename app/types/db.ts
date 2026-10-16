@@ -1,8 +1,11 @@
 /** 页面上的左右两张连接卡片：源库 / 目标库 */
 export type Side = "source" | "target";
 
-/** 连 MySQL 所需的最小配置，对应表单里的四个输入框 */
+export type DbEngine = "mysql" | "clickhouse";
+
+/** 连库所需的最小配置，对应表单里的引擎、主机、端口、用户名、密码 */
 export type DbConfig = {
+  engine: DbEngine;
   host: string;
   port: number;
   username: string;
@@ -26,6 +29,7 @@ export type SyncJob = {
   id: string;
   status: "running" | "paused" | "success" | "failed" | "stopped";
   message: string;
+  syncMode?: "full" | "structure";
   totalTables: number;
   finishedTables: number;
   runningTables: { databaseName: string; tableName: string; rowsCopied: number }[];

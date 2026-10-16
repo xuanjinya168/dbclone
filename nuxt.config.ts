@@ -17,14 +17,14 @@ export default defineNuxtConfig({
   css: ["~/assets/css/main.css"],
   app: {
     head: {
-      title: "MySQL 同步工具 · Nuxt",
+      title: "DbClone · 库克隆",
       htmlAttrs: { lang: "zh-CN" },
     },
   },
   nitro: {
     externals: {
       // 打包服务端时把 mysql2 及其原生依赖打进去，否则运行时报模块找不到
-      traceInclude: ["mysql2"],
+      traceInclude: ["mysql2", "@clickhouse/client"],
     },
   },
 });

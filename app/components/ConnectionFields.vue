@@ -1,5 +1,13 @@
 <template>
   <div class="space-y-3">
+    <UFormField label="引擎">
+      <USelect
+        :model-value="config.engine || 'mysql'"
+        :items="engineItems"
+        class="w-full"
+        @update:model-value="onEngine"
+      />
+    </UFormField>
     <UFormField label="常用账号">
       <div class="flex gap-2">
         <USelect
@@ -48,7 +56,7 @@
  * 连接表单（账号下拉 + 主机/端口/用户名/密码）。
  * 自己不存业务状态，通过 v-model:config / v-model:account-id 把改动抛给父组件。
  */
-import type { DbAccount, DbConfig } from "~/types/db";
+import type { DbAccount, DbConfig, DbEngine } from "~/types/db";
 
 const props = defineProps<{
   config: DbConfig;
@@ -64,8 +72,24 @@ const emit = defineEmits<{
 }>();
 
 const accountItems = computed(() =>
-  props.accounts.map((account) => ({ label: account.name, value: account.id }))
+  props.accounts.map((account) => ({
+    label: `${account.name}（${account.engine === "clickhouse" ? "ClickHouse" : "MySQL"}）`,
+    value: account.id,
+  }))
 );
+
+const engineItems = [
+  { label: "MySQL", value: "mysql" },
+  { label: "ClickHouse", value: "clickhouse" },
+];
+
+function onEngine(engine: string | undefined) {
+  const next = engine === "clickhouse" ? "clickhouse" : "mysql";
+  let port = props.config.port;
+  if (next === "clickhouse" && (port === 3306 || !port)) port = 8123;
+  if (next === "mysql" && (port === 8123 || !port)) port = 3306;
+  patch({ engine: next as DbEngine, port });
+}
 
 // 每次只改一个字段，但必须整份 config 抛出去，父组件的 v-model 才能更新
 function patch(partial: Partial<DbConfig>) {
