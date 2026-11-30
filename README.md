@@ -1,79 +1,54 @@
 # DbClone
 
-同构数据库克隆。支持 MySQL→MySQL、ClickHouse→ClickHouse。目标表会被删除并按源库重建，可以只克隆表结构。
+[English](README.en.md)
 
-## Setup
+同构数据库克隆工具。把源库里选中的表覆盖到另一台同类型数据库，可以只克隆表结构，也可以连数据一起克隆。
 
-Make sure to install dependencies:
+支持 **MySQL → MySQL**、**ClickHouse → ClickHouse**。源库和目标库类型必须相同。
+
+## 会做什么
+
+1. 填写源库、目标库的主机、端口、账号，并测试连接。
+2. 勾选要克隆的库和表。
+3. 在目标上删除同名表，再按源库的建表语句重建。
+4. 选择「只克隆结构」或「结构和数据」。数据按批写入，可暂停、继续或停止。
+
+目标库不存在时会自动创建，库名与源库相同。MySQL 默认端口 3306，ClickHouse 默认端口 8123。ClickHouse 会保留引擎、排序键、日期类型以及字段和表注释。
+
+并行度可选 1、2、4、8 张表，批次可选 500、1000、2000、5000 行。同一时间只跑一个任务。
+
+## 不会做什么
+
+- 不支持 MySQL 和 ClickHouse 互拷。
+- 不是增量同步，也不是双向复制。目标表会被删除并重建。
+- 任务进度只保存在当前进程里，服务重启后任务消失。
+- 停止时，正在写入的那张目标表可能不完整。
+
+## 环境
+
+- Node.js 20 或更高版本
+- 能访问源库和目标库的网络
+
+## 启动
 
 ```bash
-# npm
 npm install
-
-# pnpm
-pnpm install
-
-# yarn
-yarn install
-
-# bun
-bun install
-```
-
-## Development Server
-
-Start the development server on `http://localhost:3000`:
-
-```bash
-# npm
 npm run dev
-
-# pnpm
-pnpm dev
-
-# yarn
-yarn dev
-
-# bun
-bun run dev
 ```
 
-## Production
+浏览器打开 http://127.0.0.1:3001 。服务监听 `0.0.0.0:3001`，同一局域网内也可以用本机 IP 访问。
 
-Build the application for production:
+生产构建：
 
 ```bash
-# npm
 npm run build
-
-# pnpm
-pnpm build
-
-# yarn
-yarn build
-
-# bun
-bun run build
-```
-
-Locally preview production build:
-
-```bash
-# npm
 npm run preview
-
-# pnpm
-pnpm preview
-
-# yarn
-yarn preview
-
-# bun
-bun run preview
 ```
 
-Check out the [deployment documentation](https://nuxt.com/docs/getting-started/deployment) for more information.
+## 常用账号
 
-## License
+连接信息可以保存在本机 `data/db-accounts.json`，里面包含密码。该目录已加入 `.gitignore`，不会进入仓库。
+
+## 许可证
 
 [MIT](LICENSE)
