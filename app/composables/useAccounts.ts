@@ -1,8 +1,7 @@
-import type { DbAccount } from "~/types/db";
+import type { DbAccount, DbConfig } from "~/types/db";
 
 /**
- * 常用账号列表。
- * 首次用 useFetch（带 SSR/水合），之后增删改用 $fetch 再拉一遍。
+ * 常用账号列表与“已修改未保存”检测（UX-09）。
  */
 export async function useAccounts() {
   const accounts = ref<DbAccount[]>([]);
@@ -12,9 +11,27 @@ export async function useAccounts() {
   }
 
   async function loadAccounts() {
-    const res = await $fetch<{ success: boolean; data: DbAccount[] }>("/api/accounts");
-    if (res.success) accounts.value = res.data || [];
+    try {
+      const res = await $fetch<{ success: boolean; data: DbAccount[] }>("/api/accounts");
+      if (res.success) accounts.value = res.data || [];
+    } catch {
+      // 网络波动时保留现有内存列表，避免把下拉选项清空
+    }
   }
 
-  return { accounts, loadAccounts };
+  /** 判断表单是否已偏离所选常用账号，用于提示“已修改”并避免静默覆盖原账号。 */
+  function isAccountDirty(config: DbConfig, accountId: string): boolean {
+    if (!accountId) return false;
+    const acc = accounts.value.find((item) => item.id === accountId);
+    if (!acc) return false;
+    return (
+      acc.engine !== config.engine ||
+      acc.host.trim() !== config.host.trim() ||
+      Number(acc.port) !== Number(config.port) ||
+      acc.username.trim() !== config.username.trim() ||
+      (acc.password || "") !== (config.password || "")
+    );
+  }
+
+  return { accounts, loadAccounts, isAccountDirty };
 }

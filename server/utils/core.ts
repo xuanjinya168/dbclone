@@ -1,28 +1,47 @@
 /**
- * 服务端业务核心。API 文件只做路由，真正连库、同步、存账号都在这里。
+ * 服务端业务核心。API 文件只做路由，真正连库、预检、克隆、存账号都在这里。
  *
- * 同步模型：
- * 1. startSync 创建 job，丢进内存 Map，立刻返回 jobId（不阻塞 HTTP）
- * 2. setImmediate 里用 N 个 worker 并行 copy 表
- * 3. 前端拿 jobId 轮询 getJob 看进度
- * 4. 同一时刻只允许一个 running/paused 任务（activeJobId）
+ * 覆盖克隆模型：
+ * 1. preflightCheck 校验异构/同实例防呆，并探测目标端已有库表，返回覆盖影响面
+ * 2. startSync 创建 job，丢进内存 Map，立刻返回 jobId（不阻塞 HTTP）
+ * 3. setImmediate 里用 N 个 worker 并行重建并拷贝表
+ * 4. 前端拿 jobId 轮询 getJob 看进度；页面刷新后可通过 getActiveJob 自动续接
+ * 5. 同一时刻只允许一个 running/paused 任务（activeJobId）
  */
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
-import { chCommand, chInsert, chListDatabases, chListTables, chQuery, rewriteCreateTable } from "./clickhouse";
+import {
+  chCommand,
+  chInsert,
+  chListDatabases,
+  chListTables,
+  chQuery,
+  invalidateChClient,
+  rewriteCreateTable,
+} from "./clickhouse";
+import {
+  computeJobTerminalStatus,
+  defaultPortOf,
+  formatConnError,
+  isSameEndpoint,
+  normalizeEngine,
+  summarizeJobProgress,
+  type AccountEnv,
+  type Engine,
+  type TableOutcome,
+} from "./guard";
 
 const SYSTEM_DBS = new Set(["information_schema", "mysql", "performance_schema", "sys"]);
-// 连接池按 host:port:user:database 复用，避免每张表都新建连接
+// 连接池按 engine:host:port:user:pwdHash:database 复用，改密不会复用错凭据（UX-04）
 const pools = new Map<string, mysql.Pool>();
 const jobs = new Map<string, SyncJobState>();
 let activeJobId: string | null = null;
+let lastJobId: string | null = null;
 
 const ACCOUNT_FILE = path.resolve(fileURLToPath(new URL("../../data/db-accounts.json", import.meta.url)));
-
-type Engine = "mysql" | "clickhouse";
 
 type DbConfig = {
   engine: Engine;
@@ -37,12 +56,21 @@ type RunningTable = {
   databaseName: string;
   tableName: string;
   rowsCopied: number;
+  estimatedRows: number;
+  startedAt: number;
+};
+
+type PendingTable = {
+  databaseName: string;
+  tableName: string;
+  estimatedRows: number;
 };
 
 type SyncResult = {
   databaseName: string;
   tableName: string;
   success: boolean;
+  outcome: TableOutcome;
   rowsCopied: number;
   timeMs: number;
   message: string;
@@ -52,7 +80,10 @@ type SyncMode = "full" | "structure";
 
 type SyncJobState = {
   id: string;
-  status: string;
+  engine: Engine;
+  sourceLabel: string;
+  targetLabel: string;
+  status: "running" | "paused" | "success" | "partial_failed" | "failed" | "stopped";
   message: string;
   pauseRequested: boolean;
   stopRequested: boolean;
@@ -60,29 +91,32 @@ type SyncJobState = {
   parallelism: number;
   batchSize: number;
   syncMode: SyncMode;
+  startedAt: number;
+  finishedAt: number | null;
   running: Map<string, RunningTable>;
+  pending: PendingTable[];
   results: SyncResult[];
 };
 
-function engineOf(config: Partial<DbConfig> = {}): Engine {
-  return config.engine === "clickhouse" ? "clickhouse" : "mysql";
-}
-
 function normalizeConfig(config: Partial<DbConfig> = {}): DbConfig {
-  const engine = engineOf(config);
+  const engine = normalizeEngine(config.engine);
   return {
     engine,
     host: String(config.host || "").trim(),
-    port: Number(config.port || (engine === "clickhouse" ? 8123 : 3306)),
+    port: Number(config.port || defaultPortOf(engine)),
     username: String(config.username || "").trim(),
     password: config.password == null ? "" : String(config.password),
     database: config.database ? String(config.database) : undefined,
   };
 }
 
+function passwordDigest(password: string): string {
+  return crypto.createHash("sha256").update(password || "").digest("hex").slice(0, 16);
+}
+
 function poolKey(config: Partial<DbConfig>) {
   const c = normalizeConfig(config);
-  return [c.engine, c.host, c.port, c.username, c.database || ""].join(":");
+  return [c.engine, c.host, c.port, c.username, passwordDigest(c.password), c.database || ""].join(":");
 }
 
 function getPool(config: Partial<DbConfig>) {
@@ -108,6 +142,15 @@ function getPool(config: Partial<DbConfig>) {
   return pools.get(key)!;
 }
 
+function invalidatePool(config: Partial<DbConfig>) {
+  const key = poolKey(config);
+  const existing = pools.get(key);
+  if (existing) {
+    pools.delete(key);
+    existing.end().catch(() => {});
+  }
+}
+
 async function withConn<T>(config: Partial<DbConfig>, fn: (conn: mysql.PoolConnection) => Promise<T>) {
   const pool = getPool(config);
   const conn = await pool.getConnection();
@@ -126,9 +169,20 @@ function fail(message: string) {
   return { success: false, message };
 }
 
+function endpointLabel(config: Partial<DbConfig>): string {
+  const c = normalizeConfig(config);
+  return `${c.host || "(未填主机)"}:${c.port}`;
+}
+
 async function testConnection(config: Partial<DbConfig>) {
+  const c = normalizeConfig(config);
+  if (!c.host) {
+    return fail("请填写主机地址");
+  }
+  if (!c.username) {
+    return fail("请填写用户名");
+  }
   try {
-    const c = normalizeConfig(config);
     if (c.engine === "clickhouse") {
       await chQuery(c, "SELECT 1");
       return { success: true, message: "连接成功" };
@@ -137,59 +191,161 @@ async function testConnection(config: Partial<DbConfig>) {
       await conn.query("SELECT 1");
     });
     return { success: true, message: "连接成功" };
-  } catch {
-    return { success: false, message: "连接失败，请检查配置" };
+  } catch (e) {
+    // 失败时丢弃缓存池/客户端，避免下次重试残留旧状态（UX-04）
+    if (c.engine === "clickhouse") invalidateChClient(c);
+    else invalidatePool(c);
+    return fail(formatConnError(e, c.host, c.port));
   }
 }
 
-async function listDatabases(config: Partial<DbConfig>) {
+async function listDatabasesRaw(config: Partial<DbConfig>): Promise<string[]> {
   const c = normalizeConfig(config);
   if (c.engine === "clickhouse") {
-    return ok(await chListDatabases(c));
+    return chListDatabases(c);
   }
   const rows = await withConn(c, async (conn) => {
     const [result] = await conn.query("SHOW DATABASES");
     return result as Record<string, string>[];
   });
-  return ok(
-    rows
-      .map((row) => row.Database || Object.values(row)[0])
-      .filter((name) => name && !SYSTEM_DBS.has(name))
-  );
+  return rows
+    .map((row) => row.Database || Object.values(row)[0])
+    .filter((name): name is string => Boolean(name && !SYSTEM_DBS.has(name)));
 }
 
-async function listTables(config: Partial<DbConfig>) {
+async function listDatabases(config: Partial<DbConfig>) {
+  return ok(await listDatabasesRaw(config));
+}
+
+async function listTablesRaw(config: Partial<DbConfig>) {
   const c = normalizeConfig(config);
   if (c.engine === "clickhouse") {
-    return ok(await chListTables(c, c.database || ""));
+    return chListTables(c, c.database || "");
   }
   const rows = await withConn(c, async (conn) => {
     const [result] = await conn.query(
-      "SELECT TABLE_NAME, TABLE_ROWS, ENGINE, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
+      "SELECT TABLE_NAME, TABLE_ROWS, ENGINE, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
       [c.database]
     );
     return result as { TABLE_NAME: string; TABLE_ROWS: number; ENGINE: string; TABLE_COMMENT: string }[];
   });
-  return ok(
-    rows.map((row) => ({
-      tableName: row.TABLE_NAME,
-      rowCount: Number(row.TABLE_ROWS || 0),
-      engine: row.ENGINE,
-      comment: row.TABLE_COMMENT,
-    }))
-  );
+  return rows.map((row) => ({
+    tableName: row.TABLE_NAME,
+    rowCount: Number(row.TABLE_ROWS || 0),
+    engine: row.ENGINE || "",
+    comment: row.TABLE_COMMENT || "",
+  }));
+}
+
+async function listTables(config: Partial<DbConfig>) {
+  return ok(await listTablesRaw(config));
 }
 
 async function listTablesMulti(sourceConfig: Partial<DbConfig>, databases: string[]) {
   const data: Record<string, unknown> = {};
   for (const dbName of databases || []) {
-    const res = await listTables(Object.assign({}, sourceConfig, { database: dbName }));
-    if (!res.success) {
-      throw new Error(String(res.message || "未知错误"));
-    }
-    data[dbName] = res.data;
+    data[dbName] = await listTablesRaw(Object.assign({}, sourceConfig, { database: dbName }));
   }
   return ok(data);
+}
+
+/**
+ * UX-01 & UX-08：执行前影响面预检。
+ * 检查同构、非同实例、目标连通性，并统计目标端哪些库将被新建、哪些已有表将被 DROP 覆写。
+ */
+async function preflightCheck(payload: {
+  sourceConfig?: Partial<DbConfig>;
+  targetConfig?: Partial<DbConfig>;
+  dbTableMap?: Record<string, string[]>;
+}) {
+  const src = normalizeConfig(payload.sourceConfig);
+  const tgt = normalizeConfig(payload.targetConfig);
+  const dbTableMap = payload.dbTableMap || {};
+  const entries = Object.entries(dbTableMap).filter(([, tables]) => Array.isArray(tables) && tables.length > 0);
+  if (!entries.length) {
+    throw new Error("请至少选择一张表");
+  }
+  if (src.engine !== tgt.engine) {
+    throw new Error("源库和目标库类型必须相同。当前仅支持 MySQL→MySQL 或 ClickHouse→ClickHouse");
+  }
+  if (!tgt.host || !tgt.username) {
+    throw new Error("请先填写目标库的主机地址与用户名");
+  }
+  if (isSameEndpoint(src, tgt)) {
+    throw new Error("源库与目标库指向同一数据库实例，已禁止覆盖克隆以防清空源数据");
+  }
+
+  let targetDbs: Set<string>;
+  try {
+    targetDbs = new Set(await listDatabasesRaw(tgt));
+  } catch (e) {
+    if (tgt.engine === "clickhouse") invalidateChClient(tgt);
+    else invalidatePool(tgt);
+    throw new Error("目标库连接预检失败：" + formatConnError(e, tgt.host, tgt.port));
+  }
+
+  const newDbs: string[] = [];
+  const existingDbs: string[] = [];
+  let overwriteCount = 0;
+  let createCount = 0;
+  const perDb: {
+    databaseName: string;
+    existsOnTarget: boolean;
+    overwriteTables: string[];
+    createTables: string[];
+  }[] = [];
+
+  for (const [dbName, tables] of entries) {
+    const existsOnTarget = targetDbs.has(dbName);
+    if (!existsOnTarget) {
+      newDbs.push(dbName);
+      createCount += tables.length;
+      perDb.push({
+        databaseName: dbName,
+        existsOnTarget: false,
+        overwriteTables: [],
+        createTables: tables.slice(),
+      });
+      continue;
+    }
+    existingDbs.push(dbName);
+    const existingList = await listTablesRaw(Object.assign({}, tgt, { database: dbName }));
+    const existingNames = new Set(existingList.map((item) => item.tableName));
+    const overwriteTables: string[] = [];
+    const createTables: string[] = [];
+    for (const tableName of tables) {
+      if (existingNames.has(tableName)) overwriteTables.push(tableName);
+      else createTables.push(tableName);
+    }
+    overwriteCount += overwriteTables.length;
+    createCount += createTables.length;
+    perDb.push({
+      databaseName: dbName,
+      existsOnTarget: true,
+      overwriteTables,
+      createTables,
+    });
+  }
+
+  return ok({
+    engine: src.engine,
+    sourceLabel: endpointLabel(src),
+    targetLabel: endpointLabel(tgt),
+    summary: {
+      totalDbs: entries.length,
+      newDbs,
+      existingDbs,
+      totalTables: overwriteCount + createCount,
+      overwriteCount,
+      createCount,
+    },
+    perDb,
+  });
+}
+
+function normalizeEnv(env: unknown): AccountEnv | undefined {
+  if (env === "local" || env === "test" || env === "staging" || env === "prod") return env;
+  return undefined;
 }
 
 function readAccounts() {
@@ -223,15 +379,17 @@ function saveAccount(account: Record<string, unknown>) {
     throw new Error("请填写用户名");
   }
   const accounts = readAccounts();
-  const engine = account.engine === "clickhouse" ? "clickhouse" : "mysql";
+  const engine = normalizeEngine(typeof account.engine === "string" ? account.engine : undefined);
+  const env = normalizeEnv(account.env);
   const item = {
-    id: account.id || crypto.randomUUID(),
+    id: account.id ? String(account.id) : crypto.randomUUID(),
     name: String(account.name).trim(),
     engine,
     host: String(account.host).trim(),
-    port: Number(account.port || (engine === "clickhouse" ? 8123 : 3306)),
+    port: Number(account.port || defaultPortOf(engine)),
     username: String(account.username).trim(),
     password: account.password == null ? "" : String(account.password),
+    ...(env ? { env } : {}),
   };
   const index = accounts.findIndex((a: { id: string }) => a.id === item.id);
   if (index >= 0) {
@@ -247,50 +405,70 @@ function deleteAccount(id: string) {
   const accounts = readAccounts();
   const next = accounts.filter((a: { id: string }) => a.id !== id);
   if (next.length === accounts.length) {
-    return { success: false, message: "账号不存在" };
+    return fail("账号不存在");
   }
   writeAccounts(next);
   return { success: true, message: "已删除" };
 }
 
-/** 给前端的只读快照。running 是 Map，这里转成数组方便 JSON 序列化 */
+/** 给前端的只读快照。把成功/失败/取消/运行中/排队中分开汇报，避免前端误读进度。 */
 function snapshot(job: SyncJobState) {
+  const runningTables = Array.from(job.running.values()).map((item) => Object.assign({}, item));
+  const summary = summarizeJobProgress(job.totalTables, job.results, runningTables);
+  const elapsedMs = (job.finishedAt ?? Date.now()) - job.startedAt;
   return {
     id: job.id,
+    engine: job.engine,
+    sourceLabel: job.sourceLabel,
+    targetLabel: job.targetLabel,
     status: job.status,
     message: job.message,
     totalTables: job.totalTables,
-    finishedTables: job.results.length,
+    finishedTables: summary.completedTables,
+    succeededTables: summary.succeededTables,
+    failedTables: summary.failedTables,
+    canceledTables: summary.canceledTables,
+    totalRowsCopied: summary.totalRowsCopied,
+    percent: summary.percent,
+    elapsedMs: Math.max(0, elapsedMs),
     parallelism: job.parallelism,
     batchSize: job.batchSize,
     syncMode: job.syncMode,
     stopRequested: job.stopRequested,
-    runningTables: Array.from(job.running.values()).map((item) => Object.assign({}, item)),
+    runningTables,
+    pendingTables: job.pending.slice(),
     results: job.results.slice(),
   };
 }
 
 function refreshMessage(job: SyncJobState) {
   if (job.stopRequested && job.status !== "stopped") {
-    job.message = job.running.size ? "正在停止，等待当前批次提交：" + names(job) : "正在停止...";
+    job.message = job.running.size ? "正在等待本批提交后停止：" + names(job) : "正在停止...";
     return;
   }
   if (job.pauseRequested || job.status === "paused") {
     job.message = job.running.size
       ? "已暂停，当前表批次提交后停下：" + names(job)
-      : "已暂停，点击继续后同步剩余表";
+      : "已暂停，点击继续后克隆剩余表";
     return;
   }
+  const summary = summarizeJobProgress(job.totalTables, job.results, Array.from(job.running.values()));
   if (!job.running.size) {
-    job.message = "已完成 " + job.results.length + " / " + job.totalTables + " 张表";
+    job.message = `已处理 ${summary.completedTables} / ${job.totalTables} 张表`;
     return;
   }
-  job.message = "并行同步中 " + job.running.size + " 张：" + names(job);
+  job.message = `并行克隆中 ${job.running.size} 张：${names(job)}`;
 }
 
 function names(job: SyncJobState) {
   return Array.from(job.running.values())
-    .map((item) => item.databaseName + "." + item.tableName + (item.rowsCopied ? "（" + item.rowsCopied + "行）" : ""))
+    .map(
+      (item) =>
+        item.databaseName +
+        "." +
+        item.tableName +
+        (item.rowsCopied ? "（" + item.rowsCopied.toLocaleString("en-US") + "行）" : "")
+    )
     .join("，");
 }
 
@@ -304,18 +482,31 @@ async function awaitIfPaused(job: SyncJobState) {
   }
 }
 
-function createJob(parallelism: number, batchSize: number, syncMode: SyncMode): SyncJobState {
+function createJob(
+  engine: Engine,
+  sourceLabel: string,
+  targetLabel: string,
+  parallelism: number,
+  batchSize: number,
+  syncMode: SyncMode
+): SyncJobState {
   return {
     id: crypto.randomUUID(),
+    engine,
+    sourceLabel,
+    targetLabel,
     status: "running",
-    message: syncMode === "structure" ? "准备同步表结构" : "准备开始同步",
+    message: syncMode === "structure" ? "准备重建表结构" : "准备覆盖克隆",
     pauseRequested: false,
     stopRequested: false,
     totalTables: 0,
     parallelism,
     batchSize,
     syncMode,
+    startedAt: Date.now(),
+    finishedAt: null,
     running: new Map(),
+    pending: [],
     results: [],
   };
 }
@@ -364,16 +555,23 @@ async function getColumns(conn: mysql.PoolConnection, dbName: string, tableName:
   return (rows as { COLUMN_NAME: string }[]).map((row) => row.COLUMN_NAME);
 }
 
-function stopError() {
-  const error = new Error("STOP") as Error & { code: string };
+function stopError(rowsCopied = 0) {
+  const error = new Error("STOP") as Error & { code: string; rowsCopied: number };
   error.code = "SYNC_STOPPED";
+  error.rowsCopied = rowsCopied;
   return error;
 }
 
-/**
- * ClickHouse→ClickHouse：用 SHOW CREATE TABLE 原样建表（含字段注释、表注释、日期类型、ENGINE/ORDER BY），
- * 再按 JSONEachRow 分批拷数据，Date/DateTime 保持字符串往返。
- */
+async function handleControl(job: SyncJobState, rowsCopied = 0) {
+  if (job.stopRequested) {
+    throw stopError(rowsCopied);
+  }
+  await awaitIfPaused(job);
+  if (job.stopRequested) {
+    throw stopError(rowsCopied);
+  }
+}
+
 async function copyClickHouseTable(
   sourceCfg: Partial<DbConfig>,
   targetCfg: Partial<DbConfig>,
@@ -381,7 +579,7 @@ async function copyClickHouseTable(
   tableName: string,
   job: SyncJobState,
   batchSize: number
-) {
+): Promise<SyncResult> {
   const started = Date.now();
   const source = normalizeConfig(sourceCfg);
   const target = normalizeConfig(targetCfg);
@@ -400,7 +598,8 @@ async function copyClickHouseTable(
       databaseName: dbName,
       tableName,
       success: true,
-      message: "表结构已同步",
+      outcome: "success",
+      message: "表结构已重建（空表）",
       rowsCopied: 0,
       timeMs: Date.now() - started,
     };
@@ -422,7 +621,7 @@ async function copyClickHouseTable(
         running.rowsCopied = total;
         refreshMessage(job);
       }
-      await handleControl(job);
+      await handleControl(job, total);
     }
   }
   if (batch.length) {
@@ -433,17 +632,13 @@ async function copyClickHouseTable(
     databaseName: dbName,
     tableName,
     success: true,
-    message: "同步成功",
+    outcome: "success",
+    message: "克隆成功",
     rowsCopied: total,
     timeMs: Date.now() - started,
   };
 }
 
-/**
- * 单表覆盖同步：目标先 DROP 再按源库 CREATE。
- * full 模式再按 batchSize 分批 INSERT；structure 模式到建表为止，目标表是空的。
- * 每写完一批检查一次暂停/停止，所以点停止不会在语句中间硬切。
- */
 async function copyMysqlTable(
   sourceCfg: Partial<DbConfig>,
   targetCfg: Partial<DbConfig>,
@@ -451,7 +646,7 @@ async function copyMysqlTable(
   tableName: string,
   job: SyncJobState,
   batchSize: number
-) {
+): Promise<SyncResult> {
   const started = Date.now();
   const source = await getPool(Object.assign({}, sourceCfg, { database: dbName })).getConnection();
   const target = await getPool(Object.assign({}, targetCfg, { database: dbName })).getConnection();
@@ -465,14 +660,23 @@ async function copyMysqlTable(
         databaseName: dbName,
         tableName,
         success: true,
-        message: "表结构已同步",
+        outcome: "success",
+        message: "表结构已重建（空表）",
         rowsCopied: 0,
         timeMs: Date.now() - started,
       };
     }
     const columns = await getColumns(source, dbName, tableName);
     if (!columns.length) {
-      return { databaseName: dbName, tableName, success: true, message: "同步成功", rowsCopied: 0, timeMs: Date.now() - started };
+      return {
+        databaseName: dbName,
+        tableName,
+        success: true,
+        outcome: "success",
+        message: "克隆成功",
+        rowsCopied: 0,
+        timeMs: Date.now() - started,
+      };
     }
     const colList = columns.map((c) => "`" + c + "`").join(", ");
     const placeholders = columns.map(() => "?").join(", ");
@@ -497,7 +701,7 @@ async function copyMysqlTable(
           running.rowsCopied = total;
           refreshMessage(job);
         }
-        await handleControl(job);
+        await handleControl(job, total);
       }
     }
     if (batch.length) {
@@ -515,7 +719,8 @@ async function copyMysqlTable(
       databaseName: dbName,
       tableName,
       success: true,
-      message: "同步成功",
+      outcome: "success",
+      message: "克隆成功",
       rowsCopied: total,
       timeMs: Date.now() - started,
     };
@@ -525,49 +730,60 @@ async function copyMysqlTable(
   }
 }
 
-async function handleControl(job: SyncJobState) {
-  if (job.stopRequested) {
-    throw stopError();
-  }
-  await awaitIfPaused(job);
-  if (job.stopRequested) {
-    throw stopError();
-  }
-}
-
 async function syncOneTable(
   sourceCfg: Partial<DbConfig>,
   targetCfg: Partial<DbConfig>,
-  dbName: string,
-  tableName: string,
+  task: PendingTable,
   job: SyncJobState,
   batchSize: number
 ) {
+  const { databaseName: dbName, tableName, estimatedRows } = task;
   await awaitIfPaused(job);
   if (job.stopRequested) {
-    const result = { databaseName: dbName, tableName, success: false, message: "已取消", rowsCopied: 0, timeMs: 0 };
+    const result: SyncResult = {
+      databaseName: dbName,
+      tableName,
+      success: false,
+      outcome: "canceled",
+      message: "已取消（未开始）",
+      rowsCopied: 0,
+      timeMs: 0,
+    };
     job.results.push(result);
     refreshMessage(job);
     return result;
   }
-  job.running.set(keyOf(dbName, tableName), { databaseName: dbName, tableName, rowsCopied: 0 });
+  const startedAt = Date.now();
+  job.running.set(keyOf(dbName, tableName), {
+    databaseName: dbName,
+    tableName,
+    rowsCopied: 0,
+    estimatedRows,
+    startedAt,
+  });
   refreshMessage(job);
   try {
-    const copy = engineOf(sourceCfg) === "clickhouse" ? copyClickHouseTable : copyMysqlTable;
+    const copy = normalizeEngine(sourceCfg.engine) === "clickhouse" ? copyClickHouseTable : copyMysqlTable;
     const result = await copy(sourceCfg, targetCfg, dbName, tableName, job, batchSize);
     job.running.delete(keyOf(dbName, tableName));
     job.results.push(result);
     refreshMessage(job);
     return result;
   } catch (e) {
+    const runningSnap = job.running.get(keyOf(dbName, tableName));
     job.running.delete(keyOf(dbName, tableName));
-    const result = {
+    const err = e as { code?: string; rowsCopied?: number; message?: string };
+    const isStopped = err.code === "SYNC_STOPPED";
+    const result: SyncResult = {
       databaseName: dbName,
       tableName,
       success: false,
-      message: (e as { code?: string }).code === "SYNC_STOPPED" ? "已停止，目标表数据可能不完整" : (e as Error).message,
-      rowsCopied: 0,
-      timeMs: 0,
+      outcome: isStopped ? "canceled" : "failed",
+      message: isStopped
+        ? "已中断（目标表数据可能不完整，请重新克隆此表）"
+        : err.message || "克隆失败",
+      rowsCopied: isStopped ? Number(err.rowsCopied ?? runningSnap?.rowsCopied ?? 0) : 0,
+      timeMs: Date.now() - startedAt,
     };
     job.results.push(result);
     refreshMessage(job);
@@ -579,21 +795,30 @@ async function runJob(
   job: SyncJobState,
   sourceCfg: Partial<DbConfig>,
   targetCfg: Partial<DbConfig>,
-  dbTableMap: Record<string, string[]>
+  dbTableMap: Record<string, string[]>,
+  estimatedRowsMap: Record<string, number>
 ) {
-  const pending: [string, string][] = [];
+  const pending: PendingTable[] = [];
   for (const [dbName, tables] of Object.entries(dbTableMap || {})) {
     job.message = "正在准备目标库 " + dbName;
     try {
       await ensureDatabase(targetCfg, dbName);
-      (tables || []).forEach((tableName) => pending.push([dbName, tableName]));
+      (tables || []).forEach((tableName) =>
+        pending.push({
+          databaseName: dbName,
+          tableName,
+          estimatedRows: Number(estimatedRowsMap[`${dbName}.${tableName}`] || 0),
+        })
+      );
     } catch (e) {
+      const msg = "目标库创建/连接失败：" + ((e as Error).message || "未知错误");
       (tables || []).forEach((tableName) => {
         job.results.push({
           databaseName: dbName,
           tableName,
           success: false,
-          message: "数据库创建/连接失败: " + (e as Error).message,
+          outcome: "failed",
+          message: msg,
           rowsCopied: 0,
           timeMs: 0,
         });
@@ -601,20 +826,20 @@ async function runJob(
     }
   }
   job.totalTables = Object.values(dbTableMap || {}).reduce((sum, tables) => sum + (tables ? tables.length : 0), 0);
+  job.pending = pending.slice();
   refreshMessage(job);
 
-  const queue = pending.slice();
   const worker = async () => {
-    while (queue.length) {
+    while (job.pending.length) {
       await awaitIfPaused(job);
       if (job.stopRequested) {
         break;
       }
-      const task = queue.shift();
+      const task = job.pending.shift();
       if (!task) {
         break;
       }
-      await syncOneTable(sourceCfg, targetCfg, task[0], task[1], job, job.batchSize);
+      await syncOneTable(sourceCfg, targetCfg, task, job, job.batchSize);
     }
   };
 
@@ -623,32 +848,42 @@ async function runJob(
     workers.push(worker());
   }
   await Promise.all(workers);
-  while (queue.length) {
-    const task = queue.shift()!;
+  while (job.pending.length) {
+    const task = job.pending.shift()!;
     job.results.push({
-      databaseName: task[0],
-      tableName: task[1],
+      databaseName: task.databaseName,
+      tableName: task.tableName,
       success: false,
-      message: "已取消",
+      outcome: "canceled",
+      message: "已取消（未开始）",
       rowsCopied: 0,
       timeMs: 0,
     });
   }
-  if (job.stopRequested) {
-    job.status = "stopped";
-    job.message = "已停止，完成 " + job.results.length + " / " + job.totalTables + " 张表";
-  } else {
-    job.status = "success";
-    job.message =
-      (job.syncMode === "structure" ? "表结构同步完成，共 " : "同步完成，共 ") + job.results.length + " 张表";
-  }
+
   job.running.clear();
+  job.finishedAt = Date.now();
+  const terminal = computeJobTerminalStatus(job.stopRequested, job.results);
+  const summary = summarizeJobProgress(job.totalTables, job.results, []);
+  job.status = terminal;
+
+  const modeLabel = job.syncMode === "structure" ? "表结构重建" : "覆盖克隆";
+  if (terminal === "stopped") {
+    job.message = `已停止：成功 ${summary.succeededTables} 张，失败 ${summary.failedTables} 张，取消 ${summary.canceledTables} 张`;
+  } else if (terminal === "success") {
+    job.message = `${modeLabel}完成，共成功 ${summary.succeededTables} 张表`;
+  } else if (terminal === "partial_failed") {
+    job.message = `${modeLabel}部分失败：成功 ${summary.succeededTables} 张，失败 ${summary.failedTables} 张`;
+  } else {
+    job.message = `${modeLabel}全部失败（共 ${summary.failedTables} 张表），请展开下方查看失败原因`;
+  }
   activeJobId = null;
 }
 
 /** HTTP 立刻返回 jobId；真正跑表放在 setImmediate，避免请求一直挂起 */
 function startSync(payload: {
   dbTableMap?: Record<string, string[]>;
+  estimatedRowsMap?: Record<string, number>;
   parallelism?: number;
   batchSize?: number;
   syncMode?: SyncMode;
@@ -661,31 +896,48 @@ function startSync(payload: {
     ["running", "paused"].includes(jobs.get(activeJobId)!.status) &&
     !jobs.get(activeJobId)!.stopRequested
   ) {
-    throw new Error("已有同步任务正在执行，请等待完成或停止后再试");
+    throw new Error("已有克隆任务正在执行，请等待完成或停止后再试");
   }
   const dbTableMap = payload.dbTableMap || {};
   const total = Object.values(dbTableMap).reduce((sum, tables) => sum + (tables ? tables.length : 0), 0);
   if (!total) {
     throw new Error("请至少选择一张表");
   }
-  const srcEngine = engineOf(payload.sourceConfig);
-  const tgtEngine = engineOf(payload.targetConfig);
-  if (srcEngine !== tgtEngine) {
+  const src = normalizeConfig(payload.sourceConfig);
+  const tgt = normalizeConfig(payload.targetConfig);
+  if (src.engine !== tgt.engine) {
     throw new Error("源库和目标库类型必须相同。当前支持 MySQL→MySQL 或 ClickHouse→ClickHouse");
   }
+  if (!src.host || !src.username || !tgt.host || !tgt.username) {
+    throw new Error("请先完整填写源库与目标库的主机和用户名");
+  }
+  if (isSameEndpoint(src, tgt)) {
+    throw new Error("源库与目标库指向同一数据库实例，已禁止覆盖克隆以防清空源数据");
+  }
   const syncMode: SyncMode = payload.syncMode === "structure" ? "structure" : "full";
-  const job = createJob(normalizeParallelism(payload.parallelism || 1), normalizeBatchSize(payload.batchSize || 1000), syncMode);
+  const job = createJob(
+    src.engine,
+    endpointLabel(src),
+    endpointLabel(tgt),
+    normalizeParallelism(payload.parallelism || 1),
+    normalizeBatchSize(payload.batchSize || 1000),
+    syncMode
+  );
   job.totalTables = total;
   job.message =
     syncMode === "structure"
-      ? "共 " + total + " 张表，仅同步结构，并行 " + job.parallelism
-      : "共 " + total + " 张表，并行 " + job.parallelism + "，每批 " + job.batchSize + " 行";
+      ? `共 ${total} 张表，仅重建空表结构，并行 ${job.parallelism}`
+      : `共 ${total} 张表，覆盖结构和数据，并行 ${job.parallelism}，每批 ${job.batchSize} 行`;
   jobs.set(job.id, job);
   activeJobId = job.id;
+  lastJobId = job.id;
+  const estimatedRowsMap = payload.estimatedRowsMap || {};
   setImmediate(() => {
-    runJob(job, payload.sourceConfig || {}, payload.targetConfig || {}, dbTableMap).catch((e) => {
+    runJob(job, src, tgt, dbTableMap, estimatedRowsMap).catch((e) => {
+      job.finishedAt = Date.now();
       job.status = job.stopRequested ? "stopped" : "failed";
-      job.message = job.stopRequested ? "已停止" : "同步失败: " + e.message;
+      job.message = job.stopRequested ? "已停止" : "克隆失败: " + (e as Error).message;
+      job.running.clear();
       activeJobId = null;
     });
   });
@@ -695,9 +947,19 @@ function startSync(payload: {
 function getJob(id: string) {
   const job = jobs.get(id);
   if (!job) {
-    return fail("同步任务不存在");
+    return fail("克隆任务不存在");
   }
   return ok(snapshot(job));
+}
+
+/** UX-06：返回当前运行/暂停中的活动任务（以及最近一次任务），供页面刷新后自动续接。 */
+function getActiveJob() {
+  const active = activeJobId ? jobs.get(activeJobId) : null;
+  const last = lastJobId ? jobs.get(lastJobId) : null;
+  return ok({
+    activeJob: active ? snapshot(active) : null,
+    lastJob: last ? snapshot(last) : null,
+  });
 }
 
 function pauseJob(id: string) {
@@ -753,11 +1015,13 @@ export default {
   listTablesMulti: wrap(async (body: { sourceConfig?: Partial<DbConfig>; databases?: string[] }) =>
     listTablesMulti(body.sourceConfig || {}, body.databases || [])
   ),
+  preflightCheck: wrap(async (body) => preflightCheck(body || {})),
   listAccounts: wrap(async () => listAccounts()),
   saveAccount: wrap(async (account: Record<string, unknown>) => saveAccount(account)),
   deleteAccount: wrap(async (id: string) => deleteAccount(id)),
-  startSync: wrap(async (payload) => startSync(payload)),
+  startSync: wrap(async (payload) => startSync(payload || {})),
   getJob: wrap(async (id: string) => getJob(id)),
+  getActiveJob: wrap(async () => getActiveJob()),
   pauseJob: wrap(async (id: string) => pauseJob(id)),
   resumeJob: wrap(async (id: string) => resumeJob(id)),
   stopJob: wrap(async (id: string) => stopJob(id)),

@@ -2,10 +2,70 @@
 @import "tailwindcss";
 @import "@nuxt/ui";
 
+/* ============================================================================
+   Norman 1-to-1 Semantic Color System（对齐 game-accel-rs / rdm Studio 双主题）
+   - primary (Terracotta #D97757): 仅用于品牌标志与主流程推进按钮
+   - info    (Slate Blue #49637A / #88A6C2): 仅用于只读源库身份与活跃克隆进度
+   - success (Emerald    #157A50 / #47D195): 仅用于已连通与 100% 克隆成功
+   - warning (Amber      #B4690E / #F4B752): 仅用于暂停、部分失败、待重测与大表预警
+   - error   (Vermilion  #C43B37 / #F07975): 仅用于破坏性 DROP 覆写、失败态与高危阻断
+   ============================================================================ */
+:root {
+  --ui-bg: #f6f4ee;
+  --ui-bg-muted: #efece4;
+  --ui-bg-elevated: #ffffff;
+  --ui-bg-accented: #e7e3d8;
+  --ui-border: #e2ded3;
+  --ui-border-muted: #ebe7dc;
+  --ui-border-accented: #cfc9bc;
+
+  --ui-text: #35332f;
+  --ui-text-highlighted: #1b1a18;
+  --ui-text-muted: #6f6a60;
+  --ui-text-dimmed: #858075;
+
+  --ui-primary: #d97757;
+  --ui-info: #49637a;
+  --ui-success: #157a50;
+  --ui-warning: #b4690e;
+  --ui-error: #c43b37;
+}
+
+.dark {
+  --ui-bg: #1d1d1b;
+  --ui-bg-muted: #181816;
+  --ui-bg-elevated: #262523;
+  --ui-bg-accented: #31302c;
+  --ui-border: #353430;
+  --ui-border-muted: #2d2c28;
+  --ui-border-accented: #4a4842;
+
+  --ui-text: #d8d4cb;
+  --ui-text-highlighted: #f3f1eb;
+  --ui-text-muted: #9a958b;
+  --ui-text-dimmed: #7c7870;
+
+  --ui-primary: #d97757;
+  --ui-info: #88a6c2;
+  --ui-success: #47d195;
+  --ui-warning: #f4b752;
+  --ui-error: #f07975;
+}
+
 /* Tailwind v4 默认按钮是 cursor:default，这里改回手型 */
 @layer base {
+  body {
+    background-color: var(--ui-bg);
+    color: var(--ui-text);
+    font-feature-settings: "tnum" on;
+  }
+
   button:not(:disabled),
   [role="button"]:not(:disabled) {
     cursor: pointer;
   }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }

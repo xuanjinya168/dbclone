@@ -1,7 +1,10 @@
 /**
- * ClickHouse 连接与写入。CH→CH 同步靠 SHOW CREATE TABLE 保留引擎、排序键、注释，
+ * ClickHouse 连接与写入。CH→CH 克隆靠 SHOW CREATE TABLE 保留引擎、排序键、注释，
  * 数据用 JSONEachRow 往返，日期/DateTime 保持字符串，避免被 JS Date 改掉。
+ *
+ * UX-04：缓存键纳入密码摘要，并在连库失败时主动失效，避免改密后继续复用错误凭据。
  */
+import crypto from "node:crypto";
 import { createClient, type ClickHouseClient } from "@clickhouse/client";
 
 export type ChConn = {
@@ -14,8 +17,12 @@ export type ChConn = {
 const SYSTEM_DBS = new Set(["system", "information_schema", "INFORMATION_SCHEMA"]);
 const clients = new Map<string, ClickHouseClient>();
 
+function passwordDigest(password: string): string {
+  return crypto.createHash("sha256").update(password || "").digest("hex").slice(0, 16);
+}
+
 function keyOf(c: ChConn) {
-  return [c.host, c.port, c.username].join(":");
+  return [c.host, c.port, c.username, passwordDigest(c.password)].join(":");
 }
 
 export function getChClient(c: ChConn) {
@@ -37,6 +44,15 @@ export function getChClient(c: ChConn) {
     );
   }
   return clients.get(key)!;
+}
+
+export function invalidateChClient(c: ChConn) {
+  const key = keyOf(c);
+  const existing = clients.get(key);
+  if (existing) {
+    clients.delete(key);
+    existing.close().catch(() => {});
+  }
 }
 
 export async function chCommand(c: ChConn, query: string) {
@@ -75,8 +91,8 @@ export async function chListTables(c: ChConn, database: string) {
   return rows.map((row) => ({
     tableName: row.name,
     rowCount: Number(row.total_rows || 0),
-    engine: row.engine,
-    comment: row.comment,
+    engine: row.engine || "",
+    comment: row.comment || "",
   }));
 }
 
