@@ -5,6 +5,8 @@ import {
   formatConnError,
   isSameEndpoint,
   normalizeHost,
+  quoteIdent,
+  serializeMysqlCell,
   summarizeJobProgress,
 } from "./guard.ts";
 
@@ -98,4 +100,21 @@ test("summarizeJobProgress excludes canceled tables from completed count and add
   assert.equal(running.completedTables, 0);
   assert.equal(running.totalRowsCopied, 5000);
   assert.equal(running.percent, 50);
+});
+
+test("quoteIdent escapes embedded backticks safely", () => {
+  assert.equal(quoteIdent("orders"), "`orders`");
+  assert.equal(quoteIdent("weird`table"), "`weird``table`");
+});
+
+test("serializeMysqlCell stringifies JSON objects/arrays while preserving binary, Date, and primitives", () => {
+  assert.equal(serializeMysqlCell({ a: 1, b: [2, 3] }), '{"a":1,"b":[2,3]}');
+  assert.equal(serializeMysqlCell(["x", "y"]), '["x","y"]');
+  const buf = Buffer.from([1, 2, 3]);
+  assert.equal(serializeMysqlCell(buf), buf);
+  const dt = new Date("2026-01-01T00:00:00Z");
+  assert.equal(serializeMysqlCell(dt), dt);
+  assert.equal(serializeMysqlCell(null), null);
+  assert.equal(serializeMysqlCell("2026-01-01 12:00:00"), "2026-01-01 12:00:00");
+  assert.equal(serializeMysqlCell(42), 42);
 });

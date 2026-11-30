@@ -124,11 +124,11 @@ const portText = ref(props.config.port ? String(props.config.port) : "");
 const defaultPort = computed(() => defaultPortOf(props.config.engine));
 
 watch(
-  () => props.config.port,
-  (val) => {
-    const num = Number(portText.value);
-    if (val && val !== num) {
-      portText.value = String(val);
+  [() => props.config.port, () => props.accountId, () => props.config.engine],
+  ([val]) => {
+    const next = val ? String(val) : String(defaultPort.value);
+    if (portText.value !== next) {
+      portText.value = next;
     }
   }
 );

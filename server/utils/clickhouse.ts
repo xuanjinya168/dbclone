@@ -6,6 +6,7 @@
  */
 import crypto from "node:crypto";
 import { createClient, type ClickHouseClient } from "@clickhouse/client";
+import { quoteIdent } from "./guard";
 
 export type ChConn = {
   host: string;
@@ -67,7 +68,7 @@ export async function chQuery<T>(c: ChConn, query: string): Promise<T[]> {
 export async function chInsert(c: ChConn, db: string, table: string, values: Record<string, unknown>[]) {
   if (!values.length) return;
   await getChClient(c).insert({
-    table: "`" + db + "`.`" + table + "`",
+    table: `${quoteIdent(db)}.${quoteIdent(table)}`,
     values,
     format: "JSONEachRow",
     clickhouse_settings: {
@@ -103,7 +104,7 @@ export function rewriteCreateTable(sql: string, db: string, table: string) {
   out = out.replace(/\s+ON CLUSTER\s+('[^']+'|`[^`]+`|[A-Za-z0-9_]+)/i, "");
   out = out.replace(
     /^CREATE TABLE\s+(IF NOT EXISTS\s+)?((`[^`]+`|[A-Za-z0-9_]+)\s*\.\s*)?(`[^`]+`|[A-Za-z0-9_]+)/i,
-    "CREATE TABLE IF NOT EXISTS `" + db + "`.`" + table + "`"
+    `CREATE TABLE IF NOT EXISTS ${quoteIdent(db)}.${quoteIdent(table)}`
   );
   return out;
 }

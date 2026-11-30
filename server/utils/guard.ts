@@ -33,6 +33,25 @@ export function defaultPortOf(engine: Engine): number {
   return engine === "clickhouse" ? 8123 : 3306;
 }
 
+/** 安全转义 MySQL / ClickHouse 反引号标识符，避免库表/列名含反引号时破坏 SQL。 */
+export function quoteIdent(name: string): string {
+  return "`" + String(name).replace(/`/g, "``") + "`";
+}
+
+/**
+ * 规整 mysql2 查出的单元格值，避免插入时报错：
+ * - mysql2 会把 JSON 列自动反序列化为 JS 对象/数组，直接传给 VALUES (?) 会被转成 `k`='v' 导致语法错；
+ * - Buffer / Uint8Array / Date / 原始类型原样保留。
+ */
+export function serializeMysqlCell(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value !== "object") return value;
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array || value instanceof Date) {
+    return value;
+  }
+  return JSON.stringify(value);
+}
+
 /** 归一化主机名，识别 localhost / 127.0.0.1 / ::1 / 0.0.0.0 等价回环地址。 */
 export function normalizeHost(host?: string): string {
   const raw = String(host || "")

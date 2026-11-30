@@ -28,6 +28,8 @@ import {
   formatConnError,
   isSameEndpoint,
   normalizeEngine,
+  quoteIdent,
+  serializeMysqlCell,
   summarizeJobProgress,
   type AccountEnv,
   type Engine,
@@ -35,6 +37,7 @@ import {
 } from "./guard";
 
 const SYSTEM_DBS = new Set(["information_schema", "mysql", "performance_schema", "sys"]);
+const MAX_JOB_HISTORY = 20;
 // 连接池按 engine:host:port:user:pwdHash:database 复用，改密不会复用错凭据（UX-04）
 const pools = new Map<string, mysql.Pool>();
 const jobs = new Map<string, SyncJobState>();
@@ -135,6 +138,7 @@ function getPool(config: Partial<DbConfig>) {
         connectionLimit: 20,
         connectTimeout: 10000,
         charset: "utf8mb4",
+        dateStrings: true,
         multipleStatements: false,
       })
     );
@@ -526,19 +530,20 @@ function normalizeBatchSize(n: number) {
 
 async function ensureDatabase(config: Partial<DbConfig>, dbName: string) {
   const c = normalizeConfig(config);
+  const qDb = quoteIdent(dbName);
   if (c.engine === "clickhouse") {
-    await chCommand(c, "CREATE DATABASE IF NOT EXISTS `" + dbName + "`");
+    await chCommand(c, `CREATE DATABASE IF NOT EXISTS ${qDb}`);
     return;
   }
   await withConn(c, async (conn) => {
     await conn.query(
-      "CREATE DATABASE IF NOT EXISTS `" + dbName + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci"
+      `CREATE DATABASE IF NOT EXISTS ${qDb} CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci`
     );
   });
 }
 
 async function getCreateSql(conn: mysql.PoolConnection, tableName: string) {
-  const [rows] = await conn.query("SHOW CREATE TABLE `" + tableName + "`");
+  const [rows] = await conn.query(`SHOW CREATE TABLE ${quoteIdent(tableName)}`);
   const first = (rows as Record<string, string>[])[0];
   const sql = first && (first["Create Table"] || Object.values(first)[1]);
   if (!sql) {
@@ -583,15 +588,13 @@ async function copyClickHouseTable(
   const started = Date.now();
   const source = normalizeConfig(sourceCfg);
   const target = normalizeConfig(targetCfg);
-  const created = await chQuery<{ statement: string }>(
-    source,
-    "SHOW CREATE TABLE `" + dbName + "`.`" + tableName + "`"
-  );
+  const qFull = `${quoteIdent(dbName)}.${quoteIdent(tableName)}`;
+  const created = await chQuery<{ statement: string }>(source, `SHOW CREATE TABLE ${qFull}`);
   const statement = created[0] && created[0].statement;
   if (!statement) {
     throw new Error("无法获取表 " + tableName + " 的创建语句");
   }
-  await chCommand(target, "DROP TABLE IF EXISTS `" + dbName + "`.`" + tableName + "`");
+  await chCommand(target, `DROP TABLE IF EXISTS ${qFull}`);
   await chCommand(target, rewriteCreateTable(statement, dbName, tableName));
   if (job.syncMode === "structure") {
     return {
@@ -604,10 +607,7 @@ async function copyClickHouseTable(
       timeMs: Date.now() - started,
     };
   }
-  const rows = await chQuery<Record<string, unknown>>(
-    source,
-    "SELECT * FROM `" + dbName + "`.`" + tableName + "`"
-  );
+  const rows = await chQuery<Record<string, unknown>>(source, `SELECT * FROM ${qFull}`);
   let batch: Record<string, unknown>[] = [];
   let total = 0;
   for (const row of rows) {
@@ -650,10 +650,11 @@ async function copyMysqlTable(
   const started = Date.now();
   const source = await getPool(Object.assign({}, sourceCfg, { database: dbName })).getConnection();
   const target = await getPool(Object.assign({}, targetCfg, { database: dbName })).getConnection();
+  const qTable = quoteIdent(tableName);
   try {
     await target.query("SET FOREIGN_KEY_CHECKS = 0");
     const createSql = await getCreateSql(source, tableName);
-    await target.query("DROP TABLE IF EXISTS `" + tableName + "`");
+    await target.query(`DROP TABLE IF EXISTS ${qTable}`);
     await target.query(createSql);
     if (job.syncMode === "structure") {
       return {
@@ -678,20 +679,16 @@ async function copyMysqlTable(
         timeMs: Date.now() - started,
       };
     }
-    const colList = columns.map((c) => "`" + c + "`").join(", ");
+    const colList = columns.map(quoteIdent).join(", ");
     const placeholders = columns.map(() => "?").join(", ");
-    const [rows] = await source.query("SELECT " + colList + " FROM `" + tableName + "`");
+    const [rows] = await source.query(`SELECT ${colList} FROM ${qTable}`);
     let batch: unknown[][] = [];
     let total = 0;
     for (const row of rows as Record<string, unknown>[]) {
-      batch.push(columns.map((c) => row[c]));
+      batch.push(columns.map((c) => serializeMysqlCell(row[c])));
       if (batch.length >= batchSize) {
         const valuesSql =
-          "INSERT INTO `" +
-          tableName +
-          "` (" +
-          colList +
-          ") VALUES " +
+          `INSERT INTO ${qTable} (${colList}) VALUES ` +
           batch.map(() => "(" + placeholders + ")").join(", ");
         await target.query(valuesSql, batch.flat());
         total += batch.length;
@@ -706,11 +703,7 @@ async function copyMysqlTable(
     }
     if (batch.length) {
       const valuesSql =
-        "INSERT INTO `" +
-        tableName +
-        "` (" +
-        colList +
-        ") VALUES " +
+        `INSERT INTO ${qTable} (${colList}) VALUES ` +
         batch.map(() => "(" + placeholders + ")").join(", ");
       await target.query(valuesSql, batch.flat());
       total += batch.length;
@@ -725,6 +718,7 @@ async function copyMysqlTable(
       timeMs: Date.now() - started,
     };
   } finally {
+    await target.query("SET FOREIGN_KEY_CHECKS = 1").catch(() => {});
     source.release();
     target.release();
   }
@@ -800,6 +794,21 @@ async function runJob(
 ) {
   const pending: PendingTable[] = [];
   for (const [dbName, tables] of Object.entries(dbTableMap || {})) {
+    await awaitIfPaused(job);
+    if (job.stopRequested) {
+      (tables || []).forEach((tableName) => {
+        job.results.push({
+          databaseName: dbName,
+          tableName,
+          success: false,
+          outcome: "canceled",
+          message: "已取消（未开始）",
+          rowsCopied: 0,
+          timeMs: 0,
+        });
+      });
+      continue;
+    }
     job.message = "正在准备目标库 " + dbName;
     try {
       await ensureDatabase(targetCfg, dbName);
@@ -877,7 +886,18 @@ async function runJob(
   } else {
     job.message = `${modeLabel}全部失败（共 ${summary.failedTables} 张表），请展开下方查看失败原因`;
   }
-  activeJobId = null;
+  if (activeJobId === job.id) {
+    activeJobId = null;
+  }
+}
+
+function pruneOldJobs() {
+  if (jobs.size <= MAX_JOB_HISTORY) return;
+  for (const id of jobs.keys()) {
+    if (jobs.size <= MAX_JOB_HISTORY) break;
+    if (id === activeJobId || id === lastJobId) continue;
+    jobs.delete(id);
+  }
 }
 
 /** HTTP 立刻返回 jobId；真正跑表放在 setImmediate，避免请求一直挂起 */
@@ -890,12 +910,11 @@ function startSync(payload: {
   sourceConfig?: Partial<DbConfig>;
   targetConfig?: Partial<DbConfig>;
 }) {
-  if (
-    activeJobId &&
-    jobs.get(activeJobId) &&
-    ["running", "paused"].includes(jobs.get(activeJobId)!.status) &&
-    !jobs.get(activeJobId)!.stopRequested
-  ) {
+  const existingActive = activeJobId ? jobs.get(activeJobId) : null;
+  if (existingActive && ["running", "paused"].includes(existingActive.status)) {
+    if (existingActive.stopRequested) {
+      throw new Error("上一个克隆任务正在停止收尾中，请稍候片刻再启动新任务");
+    }
     throw new Error("已有克隆任务正在执行，请等待完成或停止后再试");
   }
   const dbTableMap = payload.dbTableMap || {};
@@ -931,6 +950,7 @@ function startSync(payload: {
   jobs.set(job.id, job);
   activeJobId = job.id;
   lastJobId = job.id;
+  pruneOldJobs();
   const estimatedRowsMap = payload.estimatedRowsMap || {};
   setImmediate(() => {
     runJob(job, src, tgt, dbTableMap, estimatedRowsMap).catch((e) => {
@@ -938,7 +958,9 @@ function startSync(payload: {
       job.status = job.stopRequested ? "stopped" : "failed";
       job.message = job.stopRequested ? "已停止" : "克隆失败: " + (e as Error).message;
       job.running.clear();
-      activeJobId = null;
+      if (activeJobId === job.id) {
+        activeJobId = null;
+      }
     });
   });
   return { success: true, jobId: job.id, data: snapshot(job) };

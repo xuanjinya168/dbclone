@@ -443,6 +443,18 @@ const preflightError = ref("");
 const preflightReport = ref<PreflightReport | null>(null);
 const preflightMap = ref<Record<string, string[]>>({});
 
+// 异步请求序号：防止慢请求后发先至覆盖最新连接/库表/预检状态
+const connSeq: Record<Side, number> = { source: 0, target: 0 };
+let tablesSeq = 0;
+let preflightSeq = 0;
+
+watch(preflightOpen, (open) => {
+  if (!open) {
+    preflightSeq += 1;
+    preflightLoading.value = false;
+  }
+});
+
 const sameEndpoint = computed(() => isSameEndpoint(source.value, target.value));
 
 const selectedTableMap = computed<Record<string, string[]>>(() =>
@@ -496,6 +508,8 @@ function setStatus(side: Side, status: ConnStatus) {
 
 /** UX-03：清空旧的下游库与表状态，避免切源后拿旧表列表跨库执行。 */
 function clearDownstreamScope() {
+  tablesSeq += 1;
+  loadingTables.value = false;
   databases.value = [];
   selectedDbs.value = [];
   dbTables.value = {};
@@ -506,6 +520,8 @@ function clearDownstreamScope() {
 /** UX-13：全局切换引擎，同步重置两侧默认端口并解除不匹配的账号绑定。 */
 function switchGlobalEngine(next: DbEngine) {
   if (next === engine.value || syncing.value) return;
+  connSeq.source += 1;
+  connSeq.target += 1;
   engine.value = next;
   const nextPort = defaultPortOf(next);
   const oldDefault = defaultPortOf(next === "mysql" ? "clickhouse" : "mysql");
@@ -545,8 +561,9 @@ function onConfigEdit(side: Side, next: DbConfig) {
   else target.value = { ...next, engine: engine.value };
 
   if (!changed) return;
+  connSeq[side] += 1;
   const currentStatus = side === "source" ? sourceStatus.value : targetStatus.value;
-  if (currentStatus.state === "ok" || currentStatus.state === "error") {
+  if (currentStatus.state === "ok" || currentStatus.state === "error" || currentStatus.state === "testing") {
     setStatus(side, { state: "stale", message: "配置已改，请重新测试" });
   }
   if (side === "source" && (databases.value.length > 0 || Object.keys(dbTables.value).length > 0)) {
@@ -563,6 +580,7 @@ function onAccountSelect(side: Side, id: string) {
   const account = accounts.value.find((item) => item.id === id);
   if (!account) return;
 
+  connSeq[side] += 1;
   const next: DbConfig = {
     engine: engine.value,
     host: account.host,
@@ -655,15 +673,17 @@ async function deleteAccount(side: Side) {
   }
 }
 
-/** 测连接：带完整 try/catch 兜底；源库测通后清空旧表并拉取新库列表（UX-03 / UX-10）。 */
+/** 测连接：带请求序号防串台与 try/catch 兜底；源库测通后清空旧表并拉取新库列表（UX-03 / UX-10）。 */
 async function testConnection(side: Side) {
-  const cfg = configOf(side);
+  const seq = ++connSeq[side];
+  const cfg = { ...configOf(side) };
   setStatus(side, { state: "testing", message: "正在测试连接…" });
   try {
     const res = await $fetch<{ success: boolean; message?: string }>("/api/test-connection", {
       method: "POST",
       body: cfg,
     });
+    if (seq !== connSeq[side]) return;
     if (!res.success) {
       const msg = res.message || "连接失败";
       setStatus(side, { state: "error", message: msg });
@@ -680,6 +700,7 @@ async function testConnection(side: Side) {
       method: "POST",
       body: cfg,
     });
+    if (seq !== connSeq[side]) return;
     if (!dbs.success) {
       const msg = dbs.message || "已连通但读取数据库列表失败";
       setStatus("source", { state: "error", message: msg });
@@ -691,6 +712,7 @@ async function testConnection(side: Side) {
     setStatus("source", { state: "ok", message: `已连通 · 共 ${list.length} 个业务库` });
     showToast(`源库已连通，加载了 ${list.length} 个数据库`, "success");
   } catch (err) {
+    if (seq !== connSeq[side]) return;
     const msg = extractErrorMessage(err);
     setStatus(side, { state: "error", message: msg });
     showToast("请求异常", "error", msg);
@@ -700,6 +722,8 @@ async function testConnection(side: Side) {
 /** 加载所选库的表列表：默认不自动全选多张表，降低误触覆盖风险（UX-12）。 */
 async function loadTables() {
   if (!selectedDbs.value.length || loadingTables.value) return;
+  const seq = ++tablesSeq;
+  const targetDbs = selectedDbs.value.slice();
   loadingTables.value = true;
   tableHint.value = "正在加载表结构元数据…";
   try {
@@ -707,9 +731,10 @@ async function loadTables() {
       "/api/tables-multi",
       {
         method: "POST",
-        body: { sourceConfig: source.value, databases: selectedDbs.value },
+        body: { sourceConfig: source.value, databases: targetDbs },
       }
     );
+    if (seq !== tablesSeq) return;
     if (!res.success || !res.data) {
       tableHint.value = res.message || "加载表列表失败";
       dbTables.value = {};
@@ -727,15 +752,18 @@ async function loadTables() {
       ])
     );
     tableHint.value = total === 0 ? "所选数据库下暂无可克隆的普通表" : "";
-    showToast(`已加载 ${selectedDbs.value.length} 个库，共 ${total} 张表`, "info");
+    showToast(`已加载 ${targetDbs.length} 个库，共 ${total} 张表`, "info");
   } catch (err) {
+    if (seq !== tablesSeq) return;
     const msg = extractErrorMessage(err);
     tableHint.value = msg;
     dbTables.value = {};
     selectedTables.value = {};
     showToast("加载表列表异常", "error", msg);
   } finally {
-    loadingTables.value = false;
+    if (seq === tablesSeq) {
+      loadingTables.value = false;
+    }
   }
 }
 
@@ -759,6 +787,7 @@ function openPreflight(dbTableMap: Record<string, string[]>) {
 }
 
 async function runPreflight() {
+  const seq = ++preflightSeq;
   preflightLoading.value = true;
   preflightError.value = "";
   preflightReport.value = null;
@@ -771,6 +800,7 @@ async function runPreflight() {
         dbTableMap: preflightMap.value,
       },
     });
+    if (seq !== preflightSeq || !preflightOpen.value) return;
     if (!res.success || !res.data) {
       preflightError.value = res.message || "预检失败";
       return;
@@ -778,9 +808,12 @@ async function runPreflight() {
     preflightReport.value = res.data;
     targetStatus.value = { state: "ok", message: "预检已连通" };
   } catch (err) {
+    if (seq !== preflightSeq || !preflightOpen.value) return;
     preflightError.value = extractErrorMessage(err);
   } finally {
-    preflightLoading.value = false;
+    if (seq === preflightSeq) {
+      preflightLoading.value = false;
+    }
   }
 }
 
@@ -820,7 +853,7 @@ async function confirmStartSync() {
   }
 }
 
-/** UX-11：一键仅重试上次失败或被取消的表（仍经过目标影响面预检）。 */
+/** UX-11：一键仅重试上次失败或被取消的表（自动沿用上次克隆模式并经目标影响面预检）。 */
 function retryUnfinished() {
   if (!retryableCount.value) return;
   if (sameEndpoint.value) {
@@ -831,6 +864,9 @@ function retryUnfinished() {
     showToast("请先确认上方源库与目标库连接配置完整", "warning");
     scrollToSection("section-conn");
     return;
+  }
+  if (job.value?.syncMode) {
+    cloneMode.value = job.value.syncMode;
   }
   openPreflight(retryableTableMap.value);
 }
