@@ -1,10 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { isSameEndpoint, normalizeHost } from "../../shared/utils/endpoint.ts";
 import {
   computeJobTerminalStatus,
   formatConnError,
-  isSameEndpoint,
-  normalizeHost,
   quoteIdent,
   serializeMysqlCell,
   summarizeJobProgress,

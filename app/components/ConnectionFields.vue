@@ -99,7 +99,8 @@
  * UX-20：支持密码显隐、端口清空不强行跳 0、删除按钮无选中时禁用。
  */
 import type { DbAccount, DbConfig } from "~/types/db";
-import { defaultPortOf, ENV_META } from "~/utils/format";
+import { defaultPortOf } from "#shared/utils/endpoint";
+import { ENV_META } from "~/utils/format";
 
 const NONE_VALUE = "__manual__";
 

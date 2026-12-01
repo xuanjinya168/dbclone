@@ -1,18 +1,11 @@
 /**
- * 服务端与单测共用的纯逻辑：端点归一化防呆、连接错误归类、任务终态与进度汇总。
- * 不依赖数据库连接或 Nitro 运行时，可直接用 node --test 跑单测。
+ * 服务端纯逻辑工具：复用 shared/utils/endpoint 的端点归一化与同实例防呆，
+ * 并提供 SQL 标识符转义、MySQL 单元格序列化、连接错误归类、任务终态与进度计算。
+ * 零数据库与 Nitro 运行时依赖，可直接用 node --test 跑单测。
  */
+import type { TableOutcome } from "../../shared/types/db.ts";
 
-export type Engine = "mysql" | "clickhouse";
-export type AccountEnv = "local" | "test" | "staging" | "prod";
-export type TableOutcome = "success" | "failed" | "canceled";
 export type JobTerminalStatus = "success" | "partial_failed" | "failed" | "stopped";
-
-export type EndpointLike = {
-  engine?: string;
-  host?: string;
-  port?: number | string;
-};
 
 export type ResultLike = {
   outcome?: TableOutcome;
@@ -24,14 +17,6 @@ export type RunningLike = {
   rowsCopied: number;
   estimatedRows?: number;
 };
-
-export function normalizeEngine(engine?: string): Engine {
-  return engine === "clickhouse" ? "clickhouse" : "mysql";
-}
-
-export function defaultPortOf(engine: Engine): number {
-  return engine === "clickhouse" ? 8123 : 3306;
-}
 
 /** 安全转义 MySQL / ClickHouse 反引号标识符，避免库表/列名含反引号时破坏 SQL。 */
 export function quoteIdent(name: string): string {
@@ -50,34 +35,6 @@ export function serializeMysqlCell(value: unknown): unknown {
     return value;
   }
   return JSON.stringify(value);
-}
-
-/** 归一化主机名，识别 localhost / 127.0.0.1 / ::1 / 0.0.0.0 等价回环地址。 */
-export function normalizeHost(host?: string): string {
-  const raw = String(host || "")
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "");
-  if (raw === "localhost" || raw === "127.0.0.1" || raw === "::1" || raw === "0.0.0.0") {
-    return "<loopback>";
-  }
-  return raw;
-}
-
-/**
- * UX-01 防呆：判断源库与目标库是否指向同一实例。
- * 一旦相同，DROP TABLE 会直接清空源表，必须硬性阻断。
- */
-export function isSameEndpoint(source?: EndpointLike, target?: EndpointLike): boolean {
-  const srcEngine = normalizeEngine(source?.engine);
-  const tgtEngine = normalizeEngine(target?.engine);
-  if (srcEngine !== tgtEngine) return false;
-  const srcHost = normalizeHost(source?.host);
-  const tgtHost = normalizeHost(target?.host);
-  if (!srcHost || !tgtHost || srcHost !== tgtHost) return false;
-  const srcPort = Number(source?.port || defaultPortOf(srcEngine));
-  const tgtPort = Number(target?.port || defaultPortOf(tgtEngine));
-  return srcPort === tgtPort;
 }
 
 /** UX-10：把底层 MySQL / ClickHouse 异常归类为可指导排查的中文原因。 */

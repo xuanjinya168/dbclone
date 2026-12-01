@@ -1,41 +1,13 @@
-import type { AccountEnv, DbConfig, DbEngine } from "~/types/db";
+/**
+ * 前端展示格式化与环境标签常量（端点规则统一从 #shared/utils/endpoint 引入）。
+ */
+import type { AccountEnv, DbEngine } from "#shared/types/db";
 
 /** 大表提示阈值：当前后端整表读入内存后再分批插入，超过 10 万行给出风险预警（UX-12）。 */
 export const LARGE_TABLE_ROWS = 100_000;
 
-export function defaultPortOf(engine: DbEngine): number {
-  return engine === "clickhouse" ? 8123 : 3306;
-}
-
 export function engineLabel(engine: DbEngine): string {
   return engine === "clickhouse" ? "ClickHouse" : "MySQL";
-}
-
-export function normalizeHost(host?: string): string {
-  const raw = String(host || "")
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "");
-  if (raw === "localhost" || raw === "127.0.0.1" || raw === "::1" || raw === "0.0.0.0") {
-    return "<loopback>";
-  }
-  return raw;
-}
-
-export function isSameEndpoint(source: DbConfig, target: DbConfig): boolean {
-  if (source.engine !== target.engine) return false;
-  const sHost = normalizeHost(source.host);
-  const tHost = normalizeHost(target.host);
-  if (!sHost || !tHost || sHost !== tHost) return false;
-  const sPort = Number(source.port || defaultPortOf(source.engine));
-  const tPort = Number(target.port || defaultPortOf(target.engine));
-  return sPort === tPort;
-}
-
-export function formatEndpoint(config: DbConfig): string {
-  const host = config.host.trim() || "(未填主机)";
-  const port = config.port || defaultPortOf(config.engine);
-  return `${host}:${port}`;
 }
 
 export function formatNumber(value: number): string {
